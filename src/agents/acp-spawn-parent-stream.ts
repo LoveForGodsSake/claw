@@ -85,10 +85,12 @@ export function startAcpSpawnParentStreamRelay(params: {
 }): AcpSpawnParentRelayHandle {
   const runId = normalizeOptionalString(params.runId) ?? "";
   const parentSessionKey = normalizeOptionalString(params.parentSessionKey) ?? "";
+  const childSessionKey = normalizeOptionalString(params.childSessionKey) ?? "";
   if (!runId || !parentSessionKey) {
     return {
       dispose: () => {},
       notifyStarted: () => {},
+      isTerminalStateReached: () => false,
     };
   }
 
@@ -219,6 +221,7 @@ export function startAcpSpawnParentStreamRelay(params: {
   };
 
   let disposed = false;
+  let reachedTerminalState = false;
   let pendingText = "";
   let lastProgressAt = Date.now();
   let stallNotified = false;
@@ -305,11 +308,14 @@ export function startAcpSpawnParentStreamRelay(params: {
   }
 
   const unsubscribe = onAgentEvent((event) => {
-    if (disposed || event.runId !== runId) {
+    if (disposed) {
       return;
     }
 
     if (event.stream === "assistant") {
+      if (event.runId !== runId) {
+        return;
+      }
       const data = event.data;
       const assistantPhase = normalizeAssistantPhase(
         (data as { phase?: unknown } | undefined)?.phase,
@@ -361,8 +367,16 @@ export function startAcpSpawnParentStreamRelay(params: {
     }
 
     const phase = normalizeOptionalString((event.data as { phase?: unknown } | undefined)?.phase);
+    const matchesRunId = event.runId === runId;
+    const eventSessionKey = normalizeOptionalString(event.sessionKey);
+    const matchesChildTerminalLifecycle =
+      (phase === "end" || phase === "error") && eventSessionKey === childSessionKey;
+    if (!matchesRunId && !matchesChildTerminalLifecycle) {
+      return;
+    }
     logEvent("lifecycle", { phase: phase ?? "unknown", data: event.data });
     if (phase === "end") {
+      reachedTerminalState = true;
       flushPending();
       const startedAt = toFiniteNumber(
         (event.data as { startedAt?: unknown } | undefined)?.startedAt,
@@ -385,6 +399,7 @@ export function startAcpSpawnParentStreamRelay(params: {
     }
 
     if (phase === "error") {
+      reachedTerminalState = true;
       flushPending();
       const errorText = normalizeOptionalString(
         (event.data as { error?: unknown } | undefined)?.error,
@@ -413,10 +428,12 @@ export function startAcpSpawnParentStreamRelay(params: {
   return {
     dispose,
     notifyStarted: emitStartNotice,
+    isTerminalStateReached: () => reachedTerminalState,
   };
 }
 
 export type AcpSpawnParentRelayHandle = {
   dispose: () => void;
   notifyStarted: () => void;
+  isTerminalStateReached: () => boolean;
 };
