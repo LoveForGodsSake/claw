@@ -1226,8 +1226,13 @@ export async function spawnAcpDirect(
         agentId: targetAgentId,
         logPath: streamLogPath,
         deliveryContext: parentDeliveryCtx,
+        allowSessionKeyErrorFallback: false,
         emitStartNotice: false,
       });
+    } else if (!relayReachedTerminalState) {
+      // Once the gateway acknowledges the run, session-key fallback must stop so
+      // later turns on the same persistent session cannot terminate this relay.
+      parentRelay?.markRunIdResolved();
     }
     if (!relayReachedTerminalState) {
       parentRelay?.notifyStarted();
