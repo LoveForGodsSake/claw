@@ -148,6 +148,7 @@ describe("speech-core native voice-note routing", () => {
         rmSync(mediaDir, { recursive: true, force: true });
       }
     }
+  });
 });
 
 describe("maybeNormalizeVoiceBubbleAudio", () => {
