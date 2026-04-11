@@ -232,6 +232,8 @@ export function startAcpSpawnParentStreamRelay(params: {
   const relayCreatedAt = Date.now();
   let allowSessionKeyErrorFallback = params.allowSessionKeyErrorFallback !== false;
   let observedChildRunId: string | undefined;
+  let pendingRunIdResolution = false;
+  let childLifecycleStarted = false;
 
   const matchesTrackedRunId = (candidateRunId: string) =>
     candidateRunId === runId || candidateRunId === observedChildRunId;
@@ -379,16 +381,18 @@ export function startAcpSpawnParentStreamRelay(params: {
     const matchesChildSessionKey =
       eventSessionKey === childSessionKey && event.ts >= relayCreatedAt;
 
-    if (
-      phase === "start" &&
-      matchesChildSessionKey &&
-      !observedChildRunId &&
-      event.runId !== runId
-    ) {
-      observedChildRunId = event.runId;
-      logEvent("lifecycle_run_id_observed", {
-        observedRunId: observedChildRunId,
-      });
+    if (phase === "start" && matchesChildSessionKey) {
+      childLifecycleStarted = true;
+      if (!observedChildRunId && event.runId !== runId) {
+        observedChildRunId = event.runId;
+        logEvent("lifecycle_run_id_observed", {
+          observedRunId: observedChildRunId,
+        });
+      }
+      if (pendingRunIdResolution) {
+        allowSessionKeyErrorFallback = false;
+        pendingRunIdResolution = false;
+      }
     }
 
     const matchesRunId = matchesTrackedRunId(event.runId);
@@ -454,7 +458,12 @@ export function startAcpSpawnParentStreamRelay(params: {
   return {
     dispose,
     markRunIdResolved: () => {
-      allowSessionKeyErrorFallback = false;
+      if (childLifecycleStarted) {
+        allowSessionKeyErrorFallback = false;
+        pendingRunIdResolution = false;
+        return;
+      }
+      pendingRunIdResolution = true;
     },
     notifyStarted: emitStartNotice,
     isTerminalStateReached: () => reachedTerminalState,

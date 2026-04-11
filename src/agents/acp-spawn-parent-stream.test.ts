@@ -312,7 +312,7 @@ describe("startAcpSpawnParentStreamRelay", () => {
     relay.dispose();
   });
 
-  it("disables session-key fallback errors once the run id is resolved", () => {
+  it("keeps session-key fallback errors until child lifecycle start is observed", () => {
     const relay = startAcpSpawnParentStreamRelay({
       runId: "run-6",
       parentSessionKey: "agent:main:main",
@@ -335,11 +335,49 @@ describe("startAcpSpawnParentStreamRelay", () => {
       },
     });
 
+    expect(collectedTexts().some((text) => text.includes("late error"))).toBe(true);
+    expect(relay.isTerminalStateReached()).toBe(true);
+    relay.dispose();
+  });
+
+  it("disables session-key fallback errors after child lifecycle start is observed", () => {
+    const relay = startAcpSpawnParentStreamRelay({
+      runId: "run-7",
+      parentSessionKey: "agent:main:main",
+      childSessionKey: "agent:codex:acp:child-run-started",
+      agentId: "codex",
+      streamFlushMs: 1,
+      noOutputNoticeMs: 120_000,
+      emitStartNotice: false,
+    });
+
+    relay.markRunIdResolved();
+
+    emitAgentEvent({
+      runId: "run-7",
+      sessionKey: "agent:codex:acp:child-run-started",
+      stream: "lifecycle",
+      data: {
+        phase: "start",
+        startedAt: 3_000,
+      },
+    });
+
+    emitAgentEvent({
+      runId: "later-run-790",
+      sessionKey: "agent:codex:acp:child-run-started",
+      stream: "lifecycle",
+      data: {
+        phase: "error",
+        error: "late error",
+      },
+    });
+
     expect(collectedTexts().some((text) => text.includes("late error"))).toBe(false);
     expect(relay.isTerminalStateReached()).toBe(false);
 
     emitAgentEvent({
-      runId: "run-6",
+      runId: "run-7",
       stream: "lifecycle",
       data: {
         phase: "end",
