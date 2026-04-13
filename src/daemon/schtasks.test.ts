@@ -243,6 +243,105 @@ describe("readScheduledTaskCommand", () => {
     );
   });
 
+  it("ignores setlocal directives before the real gateway command", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: [
+          "@echo off",
+          "setlocal enabledelayedexpansion",
+          "set OPENCLAW_PORT=18789",
+          "node gateway.js --verbose",
+        ],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--verbose"],
+          environment: {
+            OPENCLAW_PORT: "18789",
+          },
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
+  it("ignores bare setlocal lines", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: ["@echo off", "setlocal", "node gateway.js"],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js"],
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
+  it("ignores endlocal lines when parsing the command", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: [
+          "@echo off",
+          "setlocal enabledelayedexpansion",
+          "set FOO=bar",
+          "endlocal",
+          "node gateway.js --port 18789",
+        ],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--port", "18789"],
+          environment: {
+            FOO: "bar",
+          },
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
+  it("returns null when script contains only env-scope directives and comments", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: ["@echo off", "setlocal", "rem comment", "endlocal"],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toBeNull();
+      },
+    );
+  });
+
+  it("preserves working directory and env assignments around setlocal directives", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: [
+          "@echo off",
+          "setlocal enabledelayedexpansion",
+          "cd /d C:\\Projects\\openclaw",
+          "set NODE_ENV=production",
+          "node gateway.js --port 18789",
+        ],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--port", "18789"],
+          workingDirectory: "C:\\Projects\\openclaw",
+          environment: {
+            NODE_ENV: "production",
+          },
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
   it("parses command with Windows backslash paths", async () => {
     await withScheduledTaskScript(
       {

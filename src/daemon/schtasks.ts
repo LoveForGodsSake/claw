@@ -108,6 +108,53 @@ function resolveTaskUser(env: GatewayServiceEnv): string | null {
   return username;
 }
 
+type BatchScriptLine =
+  | { kind: "empty" }
+  | { kind: "echo" }
+  | { kind: "comment" }
+  | { kind: "env_scope" }
+  | { kind: "env_assignment"; key: string; value: string }
+  | { kind: "working_directory"; path: string }
+  | { kind: "command"; raw: string };
+
+function classifyBatchScriptLine(rawLine: string): BatchScriptLine {
+  const line = rawLine.trim();
+  if (!line) {
+    return { kind: "empty" };
+  }
+
+  const lower = normalizeLowercaseStringOrEmpty(line);
+  if (line.startsWith("@echo")) {
+    return { kind: "echo" };
+  }
+  if (lower.startsWith("rem ")) {
+    return { kind: "comment" };
+  }
+  if (lower === "setlocal" || lower.startsWith("setlocal ")) {
+    return { kind: "env_scope" };
+  }
+  if (lower === "endlocal" || lower.startsWith("endlocal ")) {
+    return { kind: "env_scope" };
+  }
+  if (lower.startsWith("set ")) {
+    const assignment = parseCmdSetAssignment(line.slice(4));
+    if (assignment) {
+      return {
+        kind: "env_assignment",
+        key: assignment.key,
+        value: assignment.value,
+      };
+    }
+  }
+  if (lower.startsWith("cd /d ")) {
+    return {
+      kind: "working_directory",
+      path: line.slice("cd /d ".length).trim().replace(/^"|"$/g, ""),
+    };
+  }
+  return { kind: "command", raw: line };
+}
+
 export async function readScheduledTaskCommand(
   env: GatewayServiceEnv,
 ): Promise<GatewayServiceCommandConfig | null> {
@@ -118,30 +165,26 @@ export async function readScheduledTaskCommand(
     let commandLine = "";
     const environment: Record<string, string> = {};
     for (const rawLine of content.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) {
-        continue;
+      const parsedLine = classifyBatchScriptLine(rawLine);
+      switch (parsedLine.kind) {
+        case "empty":
+        case "echo":
+        case "comment":
+        case "env_scope":
+          continue;
+        case "env_assignment":
+          environment[parsedLine.key] = parsedLine.value;
+          continue;
+        case "working_directory":
+          workingDirectory = parsedLine.path;
+          continue;
+        case "command":
+          commandLine = parsedLine.raw;
+          break;
       }
-      const lower = normalizeLowercaseStringOrEmpty(line);
-      if (line.startsWith("@echo")) {
-        continue;
+      if (commandLine) {
+        break;
       }
-      if (lower.startsWith("rem ")) {
-        continue;
-      }
-      if (lower.startsWith("set ")) {
-        const assignment = parseCmdSetAssignment(line.slice(4));
-        if (assignment) {
-          environment[assignment.key] = assignment.value;
-        }
-        continue;
-      }
-      if (lower.startsWith("cd /d ")) {
-        workingDirectory = line.slice("cd /d ".length).trim().replace(/^"|"$/g, "");
-        continue;
-      }
-      commandLine = line;
-      break;
     }
     if (!commandLine) {
       return null;
