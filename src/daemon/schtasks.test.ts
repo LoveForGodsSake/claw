@@ -266,6 +266,30 @@ describe("readScheduledTaskCommand", () => {
     );
   });
 
+  it("ignores set lines that do not parse as assignments before the gateway command", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: [
+          "@echo off",
+          "set /a 1+1",
+          "set DISPLAY_ONLY_VAR",
+          "set OPENCLAW_PORT=18789",
+          "node gateway.js --verbose",
+        ],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--verbose"],
+          environment: {
+            OPENCLAW_PORT: "18789",
+          },
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
   it("ignores bare setlocal lines", async () => {
     await withScheduledTaskScript(
       {

@@ -145,6 +145,8 @@ function classifyBatchScriptLine(rawLine: string): BatchScriptLine {
         value: assignment.value,
       };
     }
+    // Non-assignment SET forms (set /a, set /p, bare `set VAR`, etc.): skip like the pre-refactor loop.
+    return { kind: "env_scope" };
   }
   if (lower.startsWith("cd /d ")) {
     return {
