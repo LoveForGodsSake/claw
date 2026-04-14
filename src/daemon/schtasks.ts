@@ -122,6 +122,14 @@ type BatchStatementSplit = {
   remainder: string;
 };
 
+function isBackslashEscapedQuote(value: string, index: number): boolean {
+  let backslashCount = 0;
+  for (let cursor = index - 1; cursor >= 0 && value[cursor] === "\\"; cursor -= 1) {
+    backslashCount += 1;
+  }
+  return backslashCount % 2 === 1;
+}
+
 function splitFirstBatchStatement(rawLine: string): BatchStatementSplit {
   let inQuotes = false;
   let escaped = false;
@@ -138,7 +146,7 @@ function splitFirstBatchStatement(rawLine: string): BatchStatementSplit {
       escaped = true;
       continue;
     }
-    if (current === '"') {
+    if (current === '"' && !isBackslashEscapedQuote(rawLine, index)) {
       inQuotes = !inQuotes;
       continue;
     }

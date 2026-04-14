@@ -341,6 +341,21 @@ describe("readScheduledTaskCommand", () => {
     );
   });
 
+  it("does not split chained statements inside backslash-escaped quotes", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: ['@echo off', 'node gateway.js --flag "a\\"b&c" --port 18789'],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--flag", 'a"b&c', "--port", "18789"],
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
   it("ignores endlocal lines when parsing the command", async () => {
     await withScheduledTaskScript(
       {
