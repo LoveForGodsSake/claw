@@ -8,6 +8,7 @@ import {
   readScheduledTaskCommand,
   resolveTaskScriptPath,
 } from "./schtasks.js";
+import { quoteCmdScriptArg } from "./cmd-argv.js";
 
 describe("schtasks runtime parsing", () => {
   it.each(["Ready", "Running"])("parses %s status", (status) => {
@@ -350,6 +351,24 @@ describe("readScheduledTaskCommand", () => {
         const result = await readScheduledTaskCommand(env);
         expect(result).toEqual({
           programArguments: ["node", "gateway.js", "--flag", 'a"b&c', "--port", "18789"],
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
+  it("preserves chained separators inside rendered backslash-plus-quote arguments", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: [
+          "@echo off",
+          `node gateway.js --flag ${quoteCmdScriptArg('a\\"b&c')} --port 18789`,
+        ],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--flag", 'a\\"b&c', "--port", "18789"],
           sourcePath: resolveTaskScriptPath(env),
         });
       },
