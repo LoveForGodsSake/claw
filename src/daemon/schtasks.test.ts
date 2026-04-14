@@ -305,6 +305,42 @@ describe("readScheduledTaskCommand", () => {
     );
   });
 
+  it("parses the real command when setlocal shares a line with && chaining", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: [
+          "@echo off",
+          "setlocal enabledelayedexpansion && set OPENCLAW_PORT=18789 && node gateway.js --verbose",
+        ],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--verbose"],
+          environment: {
+            OPENCLAW_PORT: "18789",
+          },
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
+  it("parses the real command when endlocal shares a line with a fallback command", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: ["@echo off", "endlocal || node gateway.js --port 18789"],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--port", "18789"],
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
   it("ignores endlocal lines when parsing the command", async () => {
     await withScheduledTaskScript(
       {

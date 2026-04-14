@@ -117,6 +117,55 @@ type BatchScriptLine =
   | { kind: "working_directory"; path: string }
   | { kind: "command"; raw: string };
 
+type BatchStatementSplit = {
+  statement: string;
+  remainder: string;
+};
+
+function splitFirstBatchStatement(rawLine: string): BatchStatementSplit {
+  let inQuotes = false;
+  let escaped = false;
+  for (let index = 0; index < rawLine.length; index += 1) {
+    const current = rawLine[index];
+    if (!current) {
+      continue;
+    }
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (current === "^") {
+      escaped = true;
+      continue;
+    }
+    if (current === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) {
+      continue;
+    }
+
+    const next = rawLine[index + 1] ?? "";
+    if ((current === "&" && next === "&") || (current === "|" && next === "|")) {
+      return {
+        statement: rawLine.slice(0, index).trim(),
+        remainder: rawLine.slice(index + 2).trim(),
+      };
+    }
+    if (current === "&" && rawLine[index - 1] !== ">") {
+      return {
+        statement: rawLine.slice(0, index).trim(),
+        remainder: rawLine.slice(index + 1).trim(),
+      };
+    }
+  }
+  return {
+    statement: rawLine.trim(),
+    remainder: "",
+  };
+}
+
 function classifyBatchScriptLine(rawLine: string): BatchScriptLine {
   const line = rawLine.trim();
   if (!line) {
@@ -167,22 +216,30 @@ export async function readScheduledTaskCommand(
     let commandLine = "";
     const environment: Record<string, string> = {};
     for (const rawLine of content.split(/\r?\n/)) {
-      const parsedLine = classifyBatchScriptLine(rawLine);
-      switch (parsedLine.kind) {
-        case "empty":
-        case "echo":
-        case "comment":
-        case "env_scope":
-          continue;
-        case "env_assignment":
-          environment[parsedLine.key] = parsedLine.value;
-          continue;
-        case "working_directory":
-          workingDirectory = parsedLine.path;
-          continue;
-        case "command":
-          commandLine = parsedLine.raw;
+      let remainder = rawLine;
+      while (remainder.trim()) {
+        const split = splitFirstBatchStatement(remainder);
+        remainder = split.remainder;
+        const parsedLine = classifyBatchScriptLine(split.statement);
+        switch (parsedLine.kind) {
+          case "empty":
+          case "echo":
+          case "comment":
+          case "env_scope":
+            continue;
+          case "env_assignment":
+            environment[parsedLine.key] = parsedLine.value;
+            continue;
+          case "working_directory":
+            workingDirectory = parsedLine.path;
+            continue;
+          case "command":
+            commandLine = parsedLine.raw;
+            break;
+        }
+        if (commandLine) {
           break;
+        }
       }
       if (commandLine) {
         break;
