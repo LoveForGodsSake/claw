@@ -13,23 +13,6 @@ const AudioFormatPolicySchema = z
   })
   .optional();
 
-const QQBotSpeechQueryParamsSchema = z.record(z.string(), z.string()).optional();
-
-const QQBotTtsSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    provider: z.string().optional(),
-    baseUrl: z.string().optional(),
-    apiKey: z.string().optional(),
-    model: z.string().optional(),
-    voice: z.string().optional(),
-    authStyle: z.enum(["bearer", "api-key"]).optional(),
-    queryParams: QQBotSpeechQueryParamsSchema,
-    speed: z.number().optional(),
-  })
-  .strict()
-  .optional();
-
 const QQBotSttSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -73,7 +56,6 @@ const QQBotAccountSchema = z
   .passthrough();
 
 export const QQBotConfigSchema = QQBotAccountSchema.extend({
-  tts: QQBotTtsSchema,
   stt: QQBotSttSchema,
   accounts: z.object({}).catchall(QQBotAccountSchema.passthrough()).optional(),
   defaultAccount: z.string().optional(),
