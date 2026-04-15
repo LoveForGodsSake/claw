@@ -1,8 +1,8 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
-import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
-import { getAccessToken } from "../api.js";
 import { listQQBotAccountIds, resolveQQBotAccount } from "../config.js";
-import { debugError, debugLog } from "../utils/debug-log.js";
+import { getAccessToken } from "../engine/api/facade.js";
+import { debugError, debugLog } from "../engine/utils/debug-log.js";
+import { formatErrorMessage } from "../engine/utils/error-format.js";
 
 const API_BASE = "https://api.sgroup.qq.com";
 const DEFAULT_TIMEOUT_MS = 30000;

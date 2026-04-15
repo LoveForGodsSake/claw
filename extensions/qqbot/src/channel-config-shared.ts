@@ -4,12 +4,7 @@ import {
   deleteAccountFromConfigSection,
   setAccountEnabledInConfigSection,
 } from "openclaw/plugin-sdk/core";
-import { hasConfiguredSecretInput } from "openclaw/plugin-sdk/secret-input";
 import type { ChannelSetupInput } from "openclaw/plugin-sdk/setup";
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeStringifiedOptionalString,
-} from "openclaw/plugin-sdk/text-runtime";
 import {
   DEFAULT_ACCOUNT_ID,
   applyQQBotAccountConfig,
@@ -17,6 +12,11 @@ import {
   resolveDefaultQQBotAccountId,
   resolveQQBotAccount,
 } from "./config.js";
+import { getPlatformAdapter } from "./engine/adapter/index.js";
+import {
+  normalizeLowercaseStringOrEmpty,
+  normalizeStringifiedOptionalString,
+} from "./engine/utils/string-normalize.js";
 import type { ResolvedQQBotAccount } from "./types.js";
 
 export const qqbotMeta = {
@@ -101,7 +101,7 @@ export function isQQBotConfigured(account: ResolvedQQBotAccount | undefined): bo
   return Boolean(
     account?.appId &&
     (Boolean(account?.clientSecret) ||
-      hasConfiguredSecretInput(account?.config?.clientSecret) ||
+      getPlatformAdapter().hasConfiguredSecret(account?.config?.clientSecret) ||
       Boolean(account?.config?.clientSecretFile?.trim())),
   );
 }
