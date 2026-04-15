@@ -6,6 +6,7 @@ import type { OpenClawConfig } from "../config/config.js";
 import type { DeviceIdentity } from "../infra/device-identity.js";
 import { captureEnv } from "../test-utils/env.js";
 import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../utils/message-channel.js";
+import { GATEWAY_HANDSHAKE_CLOSE_GRACE_MS } from "./handshake-timeouts.js";
 import {
   loadConfigMock as loadConfig,
   pickPrimaryLanIPv4Mock as pickPrimaryLanIPv4,
@@ -454,6 +455,29 @@ describe("callGateway url resolution", () => {
     }
   });
 
+  it("retries when the explicit handshake close lands just after the caller timeout", async () => {
+    setLocalLoopbackGatewayConfig();
+    process.env.OPENCLAW_GATEWAY_CONNECT_ATTEMPTS = "2";
+    process.env.OPENCLAW_GATEWAY_TOKEN = "loopback-token";
+    gatewayHandshakeRetryTestState.failHandshakeTimeoutFirstStarts = 1;
+    gatewayHandshakeRetryTestState.handshakeTimeoutCloseDelayMs = 11;
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+
+    vi.useFakeTimers();
+    try {
+      const promise = callGatewayCli({ method: "health", timeoutMs: 10 });
+      await vi.advanceTimersByTimeAsync(11);
+      await vi.advanceTimersByTimeAsync(250);
+      await promise;
+
+      expect(gatewayHandshakeRetryTestState.startCount).toBe(2);
+      expect(lastRequestOptions?.method).toBe("health");
+    } finally {
+      platformSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps each retry-attempt watchdog bounded to the original timeout", async () => {
     setLocalLoopbackGatewayConfig();
     process.env.OPENCLAW_GATEWAY_CONNECT_ATTEMPTS = "3";
@@ -467,7 +491,7 @@ describe("callGateway url resolution", () => {
       const promise = callGatewayCli({ method: "health", timeoutMs: 10 }).catch((err) => {
         caught = err;
       });
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(10 + GATEWAY_HANDSHAKE_CLOSE_GRACE_MS);
       await promise;
 
       expect(String(caught)).toContain("gateway timeout after 10ms");

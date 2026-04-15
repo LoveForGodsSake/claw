@@ -38,6 +38,7 @@ import {
 } from "./method-scopes.js";
 import {
   DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS,
+  GATEWAY_HANDSHAKE_CLOSE_GRACE_MS,
   GATEWAY_HANDSHAKE_TIMEOUT_CLOSE_REASON,
   getPreauthHandshakeTimeoutMsFromEnv,
 } from "./handshake-timeouts.js";
@@ -518,6 +519,12 @@ function resolveGatewayConnectRetryBudgetMs(params: {
   return budgetMs;
 }
 
+function resolveGatewayHandshakeCloseGraceMs(params: {
+  shouldRetryHandshakeClose: boolean;
+}): number {
+  return params.shouldRetryHandshakeClose ? GATEWAY_HANDSHAKE_CLOSE_GRACE_MS : 0;
+}
+
 function ensureGatewaySupportsRequiredMethods(params: {
   requiredMethods: string[] | undefined;
   methods: string[] | undefined;
@@ -556,6 +563,7 @@ async function runSingleGatewayConnectAttempt<T>(params: {
   tlsFingerprint?: string;
   timeoutMs: number;
   safeTimerTimeoutMs: number;
+  handshakeCloseGraceMs: number;
   connectionDetails: GatewayConnectionDetails;
 }): Promise<T> {
   const { opts, scopes, url, token, password, tlsFingerprint, timeoutMs, safeTimerTimeoutMs } =
@@ -563,12 +571,22 @@ async function runSingleGatewayConnectAttempt<T>(params: {
   return await new Promise<T>((resolve, reject) => {
     let settled = false;
     let ignoreClose = false;
+    let timeoutExpired = false;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopWithTimeoutError = () => {
+      ignoreClose = true;
+      client.stop();
+      stop(new Error(formatGatewayTimeoutError(timeoutMs, params.connectionDetails)));
+    };
     const stop = (err?: Error, value?: T) => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+      }
       if (err) {
         reject(err);
       } else {
@@ -593,6 +611,10 @@ async function runSingleGatewayConnectAttempt<T>(params: {
       minProtocol: opts.minProtocol ?? PROTOCOL_VERSION,
       maxProtocol: opts.maxProtocol ?? PROTOCOL_VERSION,
       onHelloOk: async (hello) => {
+        if (timeoutExpired) {
+          stopWithTimeoutError();
+          return;
+        }
         try {
           ensureGatewaySupportsRequiredMethods({
             requiredMethods: opts.requiredMethods,
@@ -629,9 +651,14 @@ async function runSingleGatewayConnectAttempt<T>(params: {
     });
 
     const timer = setTimeout(() => {
-      ignoreClose = true;
-      client.stop();
-      stop(new Error(formatGatewayTimeoutError(timeoutMs, params.connectionDetails)));
+      if (params.handshakeCloseGraceMs <= 0) {
+        stopWithTimeoutError();
+        return;
+      }
+      timeoutExpired = true;
+      graceTimer = setTimeout(() => {
+        stopWithTimeoutError();
+      }, params.handshakeCloseGraceMs);
     }, safeTimerTimeoutMs);
 
     client.start();
@@ -665,7 +692,14 @@ async function executeGatewayRequestWithScopes<T>(params: {
     shouldRetryHandshakeClose,
     connectAttempts,
   });
-  const deadline = Date.now() + params.safeTimerTimeoutMs + retryBudgetMs;
+  const handshakeCloseGraceMs = resolveGatewayHandshakeCloseGraceMs({
+    shouldRetryHandshakeClose,
+  });
+  const deadline =
+    Date.now() +
+    params.safeTimerTimeoutMs +
+    retryBudgetMs +
+    handshakeCloseGraceMs * connectAttempts;
 
   let lastError: Error | undefined;
   for (let attempt = 1; attempt <= connectAttempts; attempt++) {
@@ -678,11 +712,16 @@ async function executeGatewayRequestWithScopes<T>(params: {
     }
     const cappedTimeoutMs = Math.min(params.timeoutMs, remainingMs);
     const cappedSafeTimerMs = Math.max(1, Math.min(params.safeTimerTimeoutMs, remainingMs));
+    const cappedHandshakeCloseGraceMs = Math.max(
+      0,
+      Math.min(handshakeCloseGraceMs, remainingMs - cappedSafeTimerMs),
+    );
     try {
       return await runSingleGatewayConnectAttempt<T>({
         ...params,
         timeoutMs: cappedTimeoutMs,
         safeTimerTimeoutMs: cappedSafeTimerMs,
+        handshakeCloseGraceMs: cappedHandshakeCloseGraceMs,
       });
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
