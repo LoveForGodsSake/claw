@@ -1,4 +1,7 @@
 export const DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+/** WebSocket close reason when the gateway drops an idle pre-auth socket (CLI may retry; #50380 / #52424). */
+export const GATEWAY_HANDSHAKE_TIMEOUT_CLOSE_REASON = "openclaw:handshake-timeout";
 export const MIN_CONNECT_CHALLENGE_TIMEOUT_MS = 250;
 export const MAX_CONNECT_CHALLENGE_TIMEOUT_MS = DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS;
 

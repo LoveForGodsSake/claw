@@ -1137,6 +1137,7 @@ export function attachGatewayUpgradeHandler(opts: {
   preauthConnectionBudget: PreauthConnectionBudget;
   resolvedAuth: ResolvedGatewayAuth;
   getResolvedAuth?: () => ResolvedGatewayAuth;
+  getClientIpConfig?: () => HookClientIpConfig;
   /** Optional rate limiter for auth brute-force protection. */
   rateLimiter?: AuthRateLimiter;
 }) {
@@ -1147,14 +1148,15 @@ export function attachGatewayUpgradeHandler(opts: {
     clients,
     preauthConnectionBudget,
     resolvedAuth,
+    getClientIpConfig,
     rateLimiter,
   } = opts;
   const getResolvedAuth = opts.getResolvedAuth ?? (() => resolvedAuth);
   httpServer.on("upgrade", (req, socket, head) => {
     void (async () => {
-      const configSnapshot = loadConfig();
-      const trustedProxies = configSnapshot.gateway?.trustedProxies ?? [];
-      const allowRealIpFallback = configSnapshot.gateway?.allowRealIpFallback === true;
+      const clientIpConfig = getClientIpConfig?.();
+      const trustedProxies = clientIpConfig?.trustedProxies ?? [];
+      const allowRealIpFallback = clientIpConfig?.allowRealIpFallback === true;
       const scopedCanvas = normalizeCanvasScopedUrl(req.url ?? "/");
       if (scopedCanvas.malformedScopedPath) {
         writeUpgradeAuthFailure(socket, { ok: false, reason: "unauthorized" });

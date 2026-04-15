@@ -36,6 +36,12 @@ import {
   resolveLeastPrivilegeOperatorScopesForMethod,
   type OperatorScope,
 } from "./method-scopes.js";
+import {
+  DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS,
+  GATEWAY_HANDSHAKE_TIMEOUT_CLOSE_REASON,
+  getPreauthHandshakeTimeoutMsFromEnv,
+} from "./handshake-timeouts.js";
+import { isLoopbackHost } from "./net.js";
 import { PROTOCOL_VERSION } from "./protocol/index.js";
 export type { GatewayConnectionDetails };
 
@@ -415,6 +421,103 @@ function formatGatewayTimeoutError(
   return `gateway timeout after ${timeoutMs}ms\n${connectionDetails.message}`;
 }
 
+class GatewayCloseTransportError extends Error {
+  readonly closeCode: number;
+  readonly closeReason: string;
+
+  constructor(params: {
+    code: number;
+    reason: string;
+    connectionDetails: GatewayConnectionDetails;
+  }) {
+    super(formatGatewayCloseError(params.code, params.reason, params.connectionDetails));
+    this.name = "GatewayCloseTransportError";
+    this.closeCode = params.code;
+    this.closeReason = normalizeOptionalString(params.reason) || "no close reason";
+  }
+}
+
+function canRetryGatewayHandshakeClose(params: {
+  allowHandshakeCloseRetry: boolean;
+  url: string;
+}): boolean {
+  if (!params.allowHandshakeCloseRetry) {
+    return false;
+  }
+  if (process.platform !== "win32") {
+    return false;
+  }
+  try {
+    const parsed = new URL(params.url);
+    return isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function shouldRetryGatewayHandshakeClose(params: {
+  allowHandshakeCloseRetry: boolean;
+  url: string;
+  err: unknown;
+}): boolean {
+  if (!(params.err instanceof GatewayCloseTransportError)) {
+    return false;
+  }
+  if (!canRetryGatewayHandshakeClose(params)) {
+    return false;
+  }
+  if (params.err.closeCode !== 1000) {
+    return false;
+  }
+  if (params.err.closeReason !== GATEWAY_HANDSHAKE_TIMEOUT_CLOSE_REASON) {
+    return false;
+  }
+  return true;
+}
+
+function resolveGatewayConnectAttempts(params: {
+  shouldRetryHandshakeClose: boolean;
+}): number {
+  if (!params.shouldRetryHandshakeClose) {
+    return 1;
+  }
+  const raw = process.env.OPENCLAW_GATEWAY_CONNECT_ATTEMPTS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      const n = Math.floor(parsed);
+      if (n >= 1 && n <= 10) {
+        return n;
+      }
+    }
+  }
+  return 3;
+}
+
+function delayGatewayConnectRetryMs(attempt: number): Promise<void> {
+  const ms = Math.min(750, 250 * attempt);
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function resolveGatewayConnectRetryBudgetMs(params: {
+  shouldRetryHandshakeClose: boolean;
+  connectAttempts: number;
+}): number {
+  if (!params.shouldRetryHandshakeClose || params.connectAttempts <= 1) {
+    return 0;
+  }
+  const handshakeTimeoutMs =
+    getPreauthHandshakeTimeoutMsFromEnv() || DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS;
+  let budgetMs = 0;
+  for (let attempt = 1; attempt < params.connectAttempts; attempt += 1) {
+    budgetMs += handshakeTimeoutMs;
+    budgetMs += Math.min(750, 250 * attempt);
+  }
+  return budgetMs;
+}
+
 function ensureGatewaySupportsRequiredMethods(params: {
   requiredMethods: string[] | undefined;
   methods: string[] | undefined;
@@ -444,7 +547,7 @@ function ensureGatewaySupportsRequiredMethods(params: {
   }
 }
 
-async function executeGatewayRequestWithScopes<T>(params: {
+async function runSingleGatewayConnectAttempt<T>(params: {
   opts: CallGatewayBaseOptions;
   scopes: OperatorScope[];
   url: string;
@@ -457,11 +560,6 @@ async function executeGatewayRequestWithScopes<T>(params: {
 }): Promise<T> {
   const { opts, scopes, url, token, password, tlsFingerprint, timeoutMs, safeTimerTimeoutMs } =
     params;
-  // Yield to the event loop before starting the WebSocket connection.
-  // On Windows with large dist bundles, heavy synchronous module loading
-  // can starve the event loop, preventing timely processing of the
-  // connect.challenge frame and causing handshake timeouts (#48736).
-  await new Promise<void>((r) => setImmediate(r));
   return await new Promise<T>((resolve, reject) => {
     let settled = false;
     let ignoreClose = false;
@@ -520,7 +618,13 @@ async function executeGatewayRequestWithScopes<T>(params: {
         }
         ignoreClose = true;
         client.stop();
-        stop(new Error(formatGatewayCloseError(code, reason, params.connectionDetails)));
+        stop(
+          new GatewayCloseTransportError({
+            code,
+            reason,
+            connectionDetails: params.connectionDetails,
+          }),
+        );
       },
     });
 
@@ -534,9 +638,74 @@ async function executeGatewayRequestWithScopes<T>(params: {
   });
 }
 
+async function executeGatewayRequestWithScopes<T>(params: {
+  opts: CallGatewayBaseOptions;
+  allowHandshakeCloseRetry: boolean;
+  scopes: OperatorScope[];
+  url: string;
+  token?: string;
+  password?: string;
+  tlsFingerprint?: string;
+  timeoutMs: number;
+  safeTimerTimeoutMs: number;
+  connectionDetails: GatewayConnectionDetails;
+}): Promise<T> {
+  // Yield to the event loop before starting the WebSocket connection.
+  // On Windows with large dist bundles, heavy synchronous module loading
+  // can starve the event loop, preventing timely processing of the
+  // connect.challenge frame and causing handshake timeouts (#48736).
+  await new Promise<void>((r) => setImmediate(r));
+
+  const shouldRetryHandshakeClose = canRetryGatewayHandshakeClose({
+    allowHandshakeCloseRetry: params.allowHandshakeCloseRetry,
+    url: params.url,
+  });
+  const connectAttempts = resolveGatewayConnectAttempts({ shouldRetryHandshakeClose });
+  const retryBudgetMs = resolveGatewayConnectRetryBudgetMs({
+    shouldRetryHandshakeClose,
+    connectAttempts,
+  });
+  const deadline = Date.now() + params.safeTimerTimeoutMs + retryBudgetMs;
+
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= connectAttempts; attempt++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw (
+        lastError ??
+        new Error(formatGatewayTimeoutError(params.timeoutMs, params.connectionDetails))
+      );
+    }
+    const cappedTimeoutMs = Math.min(params.timeoutMs, remainingMs);
+    const cappedSafeTimerMs = Math.max(1, Math.min(params.safeTimerTimeoutMs, remainingMs));
+    try {
+      return await runSingleGatewayConnectAttempt<T>({
+        ...params,
+        timeoutMs: cappedTimeoutMs,
+        safeTimerTimeoutMs: cappedSafeTimerMs,
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (
+        attempt >= connectAttempts ||
+        !shouldRetryGatewayHandshakeClose({
+          allowHandshakeCloseRetry: params.allowHandshakeCloseRetry,
+          url: params.url,
+          err: lastError,
+        })
+      ) {
+        throw lastError;
+      }
+      await delayGatewayConnectRetryMs(attempt);
+    }
+  }
+  throw lastError ?? new Error("gateway connect failed");
+}
+
 async function callGatewayWithScopes<T = Record<string, unknown>>(
   opts: CallGatewayBaseOptions,
   scopes: OperatorScope[],
+  runtime: { allowHandshakeCloseRetry: boolean } = { allowHandshakeCloseRetry: false },
 ): Promise<T> {
   const { timeoutMs, safeTimerTimeoutMs } = resolveGatewayCallTimeout(opts.timeoutMs);
   const context = resolveGatewayCallContext(opts);
@@ -561,6 +730,7 @@ async function callGatewayWithScopes<T = Record<string, unknown>>(
   const { token, password } = resolvedCredentials;
   return await executeGatewayRequestWithScopes<T>({
     opts,
+    allowHandshakeCloseRetry: runtime.allowHandshakeCloseRetry,
     scopes,
     url,
     token,
@@ -582,7 +752,7 @@ export async function callGatewayCli<T = Record<string, unknown>>(
   opts: CallGatewayCliOptions,
 ): Promise<T> {
   const scopes = Array.isArray(opts.scopes) ? opts.scopes : CLI_DEFAULT_OPERATOR_SCOPES;
-  return await callGatewayWithScopes(opts, scopes);
+  return await callGatewayWithScopes(opts, scopes, { allowHandshakeCloseRetry: true });
 }
 
 export async function callGatewayLeastPrivilege<T = Record<string, unknown>>(
