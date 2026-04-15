@@ -17,18 +17,6 @@ describe("qqbot config", () => {
       schema: manifest.configSchema,
       cacheKey: "qqbot.manifest.speech-overrides",
       value: {
-        tts: {
-          provider: "openai",
-          baseUrl: "https://example.com/v1",
-          apiKey: "tts-key",
-          model: "gpt-4o-mini-tts",
-          voice: "alloy",
-          authStyle: "api-key",
-          queryParams: {
-            format: "wav",
-          },
-          speed: 1.1,
-        },
         stt: {
           provider: "openai",
           baseUrl: "https://example.com/v1",
@@ -118,7 +106,7 @@ describe("qqbot config", () => {
       accounts: {
         bot2: {
           appId: "654321",
-          tts: {
+          stt: {
             provider: "openai",
           },
         },
