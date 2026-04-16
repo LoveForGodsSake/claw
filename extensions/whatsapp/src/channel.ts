@@ -49,6 +49,12 @@ const loadWhatsAppChannelReactAction = createLazyRuntimeModule(
   () => import("./channel-react-action.js"),
 );
 
+function resolveConfiguredStateOnAuthTimeout(params: { snapshotConfigured?: boolean }): boolean {
+  // For observational status timeouts, preserve the last known configured bit when present.
+  // Otherwise fall back to the account-derived channel-configured state for WhatsApp.
+  return params.snapshotConfigured ?? true;
+}
+
 function parseWhatsAppExplicitTarget(raw: string) {
   const normalized = normalizeWhatsAppTarget(raw);
   if (!normalized) {
@@ -75,8 +81,12 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> =
         },
         setupWizard: whatsappSetupWizardProxy,
         setup: whatsappSetupAdapter,
-        isConfigured: async (account) =>
-          await (await loadWhatsAppChannelRuntime()).webAuthExists(account.authDir),
+        isConfigured: async (account) => {
+          const auth = await (
+            await loadWhatsAppChannelRuntime()
+          ).readWebAuthExistsBestEffort(account.authDir);
+          return auth.exists || auth.timedOut;
+        },
       }),
       agentTools: () => [createWhatsAppLoginTool()],
       allowlist: buildDmGroupAccountAllowlistAdapter({
@@ -183,23 +193,36 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> =
         collectStatusIssues: collectWhatsAppStatusIssues,
         buildChannelSummary: async ({ account, snapshot }) => {
           const authDir = account.authDir;
+          const auth = authDir
+            ? await (await loadWhatsAppChannelRuntime()).readWebAuthSnapshotBestEffort(authDir)
+            : {
+                linked: false,
+                timedOut: false,
+                authAgeMs: null,
+                selfId: { e164: null, jid: null, lid: null },
+              };
           const linked =
             typeof snapshot.linked === "boolean"
               ? snapshot.linked
-              : authDir
-                ? await (await loadWhatsAppChannelRuntime()).webAuthExists(authDir)
-                : false;
-          const authAgeMs =
-            linked && authDir
-              ? (await loadWhatsAppChannelRuntime()).getWebAuthAgeMs(authDir)
-              : null;
+              : auth.timedOut
+                ? undefined
+                : auth.linked;
+          const configured = auth.timedOut
+            ? resolveConfiguredStateOnAuthTimeout({
+                snapshotConfigured:
+                  typeof snapshot.configured === "boolean" ? snapshot.configured : undefined,
+              })
+            : typeof linked === "boolean"
+              ? linked
+              : auth.linked;
+          const authAgeMs = typeof linked === "boolean" && linked ? auth.authAgeMs : null;
           const self =
-            linked && authDir
-              ? (await loadWhatsAppChannelRuntime()).readWebSelfId(authDir)
-              : { e164: null, jid: null };
+            typeof linked === "boolean" && linked
+              ? auth.selfId
+              : { e164: null, jid: null, lid: null };
           return {
-            configured: linked,
-            linked,
+            configured,
+            ...(typeof linked === "boolean" ? { linked } : {}),
             authAgeMs,
             self,
             running: snapshot.running ?? false,
@@ -215,14 +238,16 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> =
           };
         },
         resolveAccountSnapshot: async ({ account, runtime }) => {
-          const linked = await (await loadWhatsAppChannelRuntime()).webAuthExists(account.authDir);
+          const auth = await (
+            await loadWhatsAppChannelRuntime()
+          ).readWebAuthExistsBestEffort(account.authDir);
           return {
             accountId: account.accountId,
             name: account.name,
             enabled: account.enabled,
-            configured: true,
+            configured: auth.timedOut ? resolveConfiguredStateOnAuthTimeout({}) : auth.exists,
             extra: {
-              linked,
+              ...(auth.timedOut ? {} : { linked: auth.exists }),
               connected: runtime?.connected ?? false,
               reconnectAttempts: runtime?.reconnectAttempts,
               lastConnectedAt: runtime?.lastConnectedAt ?? null,
@@ -266,7 +291,22 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> =
         loginWithQrStart: async ({ accountId, force, timeoutMs, verbose }) =>
           await (
             await loadWhatsAppChannelRuntime()
-          ).startWebLoginWithQr({
+          ).startWebLoginWithQrAfterPreflight({
+            accountId,
+            force,
+            timeoutMs,
+            verbose,
+          }),
+        loginWithQrStartExisting: async ({ accountId }) =>
+          await (
+            await loadWhatsAppChannelRuntime()
+          ).readExistingWebLoginWithQrResult({
+            accountId,
+          }),
+        loginWithQrStartPreflight: async ({ accountId, force, timeoutMs, verbose }) =>
+          await (
+            await loadWhatsAppChannelRuntime()
+          ).preflightWebLoginWithQrStart({
             accountId,
             force,
             timeoutMs,

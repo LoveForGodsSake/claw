@@ -1,4 +1,7 @@
 import {
+  preflightWebLoginWithQrStart as preflightWebLoginWithQrStartImpl,
+  readExistingWebLoginWithQrResult as readExistingWebLoginWithQrResultImpl,
+  startWebLoginWithQrAfterPreflight as startWebLoginWithQrAfterPreflightImpl,
   startWebLoginWithQr as startWebLoginWithQrImpl,
   waitForWebLogin as waitForWebLoginImpl,
 } from "../login-qr-runtime.js";
@@ -7,6 +10,9 @@ import {
   getWebAuthAgeMs as getWebAuthAgeMsImpl,
   logWebSelfId as logWebSelfIdImpl,
   logoutWeb as logoutWebImpl,
+  readWebAuthExistsBestEffort as readWebAuthExistsBestEffortImpl,
+  readWebAuthExistsForDecision as readWebAuthExistsForDecisionImpl,
+  readWebAuthSnapshotBestEffort as readWebAuthSnapshotBestEffortImpl,
   readWebSelfId as readWebSelfIdImpl,
   webAuthExists as webAuthExistsImpl,
 } from "./auth-store.js";
@@ -18,9 +24,18 @@ type GetActiveWebListener = typeof import("./active-listener.js").getActiveWebLi
 type GetWebAuthAgeMs = typeof import("./auth-store.js").getWebAuthAgeMs;
 type LogWebSelfId = typeof import("./auth-store.js").logWebSelfId;
 type LogoutWeb = typeof import("./auth-store.js").logoutWeb;
+type ReadWebAuthExistsBestEffort = typeof import("./auth-store.js").readWebAuthExistsBestEffort;
+type ReadWebAuthExistsForDecision = typeof import("./auth-store.js").readWebAuthExistsForDecision;
+type ReadWebAuthSnapshotBestEffort = typeof import("./auth-store.js").readWebAuthSnapshotBestEffort;
 type ReadWebSelfId = typeof import("./auth-store.js").readWebSelfId;
 type WebAuthExists = typeof import("./auth-store.js").webAuthExists;
 type LoginWeb = typeof import("./login.js").loginWeb;
+type PreflightWebLoginWithQrStart =
+  typeof import("../login-qr-runtime.js").preflightWebLoginWithQrStart;
+type ReadExistingWebLoginWithQrResult =
+  typeof import("../login-qr-runtime.js").readExistingWebLoginWithQrResult;
+type StartWebLoginWithQrAfterPreflight =
+  typeof import("../login-qr-runtime.js").startWebLoginWithQrAfterPreflight;
 type StartWebLoginWithQr = typeof import("../login-qr-runtime.js").startWebLoginWithQr;
 type WaitForWebLogin = typeof import("../login-qr-runtime.js").waitForWebLogin;
 type WhatsAppSetupWizard = typeof import("./setup-surface.js").whatsappSetupWizard;
@@ -44,6 +59,24 @@ export function logoutWeb(...args: Parameters<LogoutWeb>): ReturnType<LogoutWeb>
   return logoutWebImpl(...args);
 }
 
+export function readWebAuthExistsBestEffort(
+  ...args: Parameters<ReadWebAuthExistsBestEffort>
+): ReturnType<ReadWebAuthExistsBestEffort> {
+  return readWebAuthExistsBestEffortImpl(...args);
+}
+
+export function readWebAuthExistsForDecision(
+  ...args: Parameters<ReadWebAuthExistsForDecision>
+): ReturnType<ReadWebAuthExistsForDecision> {
+  return readWebAuthExistsForDecisionImpl(...args);
+}
+
+export function readWebAuthSnapshotBestEffort(
+  ...args: Parameters<ReadWebAuthSnapshotBestEffort>
+): ReturnType<ReadWebAuthSnapshotBestEffort> {
+  return readWebAuthSnapshotBestEffortImpl(...args);
+}
+
 export function readWebSelfId(...args: Parameters<ReadWebSelfId>): ReturnType<ReadWebSelfId> {
   return readWebSelfIdImpl(...args);
 }
@@ -56,10 +89,28 @@ export function loginWeb(...args: Parameters<LoginWeb>): ReturnType<LoginWeb> {
   return loginWebImpl(...args);
 }
 
+export async function preflightWebLoginWithQrStart(
+  ...args: Parameters<PreflightWebLoginWithQrStart>
+): ReturnType<PreflightWebLoginWithQrStart> {
+  return await preflightWebLoginWithQrStartImpl(...args);
+}
+
+export async function readExistingWebLoginWithQrResult(
+  ...args: Parameters<ReadExistingWebLoginWithQrResult>
+): Promise<Awaited<ReturnType<ReadExistingWebLoginWithQrResult>>> {
+  return await readExistingWebLoginWithQrResultImpl(...args);
+}
+
 export async function startWebLoginWithQr(
   ...args: Parameters<StartWebLoginWithQr>
 ): ReturnType<StartWebLoginWithQr> {
   return await startWebLoginWithQrImpl(...args);
+}
+
+export async function startWebLoginWithQrAfterPreflight(
+  ...args: Parameters<StartWebLoginWithQrAfterPreflight>
+): ReturnType<StartWebLoginWithQrAfterPreflight> {
+  return await startWebLoginWithQrAfterPreflightImpl(...args);
 }
 
 export async function waitForWebLogin(
