@@ -6,6 +6,7 @@ import { parseFeishuCommentTarget, type CommentFileType } from "./comment-target
 
 const COMMENT_TYPING_REACTION_TYPE = "Typing";
 const COMMENT_REACTION_TIMEOUT_MS = 30_000;
+const COMMENT_TYPING_REACTION_DEFAULT_ACCOUNT_ID = "default";
 const commentTypingReactionState = new Map<
   string,
   {
@@ -25,11 +26,13 @@ type FeishuCommentReactionClient = ReturnType<typeof createFeishuClient> & {
 };
 
 function buildCommentTypingReactionKey(params: {
+  accountId?: string;
   fileToken: string;
   fileType: CommentFileType;
   replyId: string;
 }): string {
-  return `${params.fileType}:${params.fileToken}:${params.replyId}`;
+  const accountId = params.accountId?.trim() || COMMENT_TYPING_REACTION_DEFAULT_ACCOUNT_ID;
+  return `${accountId}:${params.fileType}:${params.fileToken}:${params.replyId}`;
 }
 
 function ensureCommentTypingReactionState(key: string) {
@@ -185,6 +188,7 @@ export async function cleanupAmbientCommentTypingReaction(params: {
   deliveryContext?: {
     channel?: string;
     to?: string;
+    accountId?: string;
     threadId?: string | number;
   };
   runtime?: RuntimeEnv;
@@ -206,6 +210,7 @@ export async function cleanupAmbientCommentTypingReaction(params: {
     return false;
   }
   const key = buildCommentTypingReactionKey({
+    accountId: deliveryContext?.accountId,
     fileToken: target.fileToken,
     fileType: target.fileType,
     replyId,
@@ -235,6 +240,7 @@ export function createCommentTypingReactionLifecycle(params: {
 }) {
   const key = params.replyId?.trim()
     ? buildCommentTypingReactionKey({
+        accountId: params.accountId,
         fileToken: params.fileToken,
         fileType: params.fileType,
         replyId: params.replyId.trim(),
