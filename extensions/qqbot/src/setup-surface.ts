@@ -12,48 +12,22 @@ import {
   applyQQBotAccountConfig,
 } from "./config.js";
 import { getPlatformAdapter } from "./engine/adapter/index.js";
+import { clearCredentialField } from "./engine/config/credentials.js";
+import { isAccountConfigured } from "./engine/config/resolve.js";
 import { normalizeOptionalString } from "./engine/utils/string-normalize.js";
 
 const channel = "qqbot" as const;
 
-type QQBotEnvCredentialField = "appId" | "clientSecret";
-
-/**
- * Clear only the credential fields owned by the setup prompt that switched to
- * env-backed resolution. This preserves mixed-source setups such as config
- * AppID + env AppSecret.
- */
 function clearQQBotCredentialField(
   cfg: OpenClawConfig,
   accountId: string,
-  field: QQBotEnvCredentialField,
+  field: "appId" | "clientSecret",
 ): OpenClawConfig {
-  const next = { ...cfg };
-  const qqbot = { ...(next.channels?.qqbot as Record<string, unknown> | undefined) };
-
-  const clearField = (entry: Record<string, unknown>) => {
-    if (field === "appId") {
-      delete entry.appId;
-      return;
-    }
-    delete entry.clientSecret;
-    delete entry.clientSecretFile;
-  };
-
-  if (accountId === DEFAULT_ACCOUNT_ID) {
-    clearField(qqbot);
-  } else {
-    const accounts = { ...(qqbot.accounts as Record<string, Record<string, unknown>> | undefined) };
-    if (accounts[accountId]) {
-      const entry = { ...accounts[accountId] };
-      clearField(entry);
-      accounts[accountId] = entry;
-      qqbot.accounts = accounts;
-    }
-  }
-
-  next.channels = { ...next.channels, qqbot };
-  return next;
+  return clearCredentialField(
+    cfg as unknown as Record<string, unknown>,
+    accountId,
+    field,
+  ) as OpenClawConfig;
 }
 
 const QQBOT_SETUP_HELP_LINES = [
@@ -79,12 +53,7 @@ export const qqbotSetupWizard: ChannelSetupWizard = {
         const account = resolveQQBotAccount(cfg, resolvedAccountId, {
           allowUnresolvedSecretRef: true,
         });
-        return Boolean(
-          account.appId &&
-          (Boolean(account.clientSecret) ||
-            getPlatformAdapter().hasConfiguredSecret(account.config.clientSecret) ||
-            Boolean(account.config.clientSecretFile?.trim())),
-        );
+        return isAccountConfigured(account as never);
       }),
   }),
   credentials: [
