@@ -49,6 +49,10 @@ function resolveSystemdUnitPathForName(env: GatewayServiceEnv, name: string): st
   return path.posix.join(home, ".config", "systemd", "user", `${name}.service`);
 }
 
+function resolveSystemdSystemUnitPathForName(name: string): string {
+  return path.posix.join("/etc", "systemd", "system", `${name}.service`);
+}
+
 function resolveSystemdServiceName(env: GatewayServiceEnv): string {
   const override = env.OPENCLAW_SYSTEMD_UNIT?.trim();
   if (override) {
@@ -61,8 +65,35 @@ function resolveSystemdUnitPath(env: GatewayServiceEnv): string {
   return resolveSystemdUnitPathForName(env, resolveSystemdServiceName(env));
 }
 
+function resolveSystemdSystemUnitPath(env: GatewayServiceEnv): string {
+  return resolveSystemdSystemUnitPathForName(resolveSystemdServiceName(env));
+}
+
 export function resolveSystemdUserUnitPath(env: GatewayServiceEnv): string {
   return resolveSystemdUnitPath(env);
+}
+
+type ResolvedSystemdStatusUnit = {
+  unitPath: string;
+  scope: "user" | "system";
+};
+
+async function resolveSystemdStatusUnit(
+  env: GatewayServiceEnv,
+): Promise<ResolvedSystemdStatusUnit | null> {
+  const candidates: ResolvedSystemdStatusUnit[] = [
+    { unitPath: resolveSystemdUnitPath(env), scope: "user" },
+    { unitPath: resolveSystemdSystemUnitPath(env), scope: "system" },
+  ];
+  for (const candidate of candidates) {
+    try {
+      await fs.access(candidate.unitPath);
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 export { enableSystemdUserLinger, readSystemdUserLingerStatus };
@@ -73,64 +104,67 @@ export type { SystemdUserLingerStatus };
 export async function readSystemdServiceExecStart(
   env: GatewayServiceEnv,
 ): Promise<GatewayServiceCommandConfig | null> {
-  const unitPath = resolveSystemdUnitPath(env);
-  try {
-    const content = await fs.readFile(unitPath, "utf8");
-    let execStart = "";
-    let workingDirectory = "";
-    const inlineEnvironment: Record<string, string> = {};
-    const environmentFileSpecs: string[] = [];
-    for (const rawLine of content.split("\n")) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#")) {
-        continue;
-      }
-      if (line.startsWith("ExecStart=")) {
-        execStart = line.slice("ExecStart=".length).trim();
-      } else if (line.startsWith("WorkingDirectory=")) {
-        workingDirectory = line.slice("WorkingDirectory=".length).trim();
-      } else if (line.startsWith("Environment=")) {
-        const raw = line.slice("Environment=".length).trim();
-        const parsed = parseSystemdEnvAssignment(raw);
-        if (parsed) {
-          inlineEnvironment[parsed.key] = parsed.value;
+  const unitPaths = [resolveSystemdUnitPath(env), resolveSystemdSystemUnitPath(env)];
+  for (const unitPath of unitPaths) {
+    try {
+      const content = await fs.readFile(unitPath, "utf8");
+      let execStart = "";
+      let workingDirectory = "";
+      const inlineEnvironment: Record<string, string> = {};
+      const environmentFileSpecs: string[] = [];
+      for (const rawLine of content.split("\n")) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) {
+          continue;
         }
-      } else if (line.startsWith("EnvironmentFile=")) {
-        const raw = line.slice("EnvironmentFile=".length).trim();
-        if (raw) {
-          environmentFileSpecs.push(raw);
+        if (line.startsWith("ExecStart=")) {
+          execStart = line.slice("ExecStart=".length).trim();
+        } else if (line.startsWith("WorkingDirectory=")) {
+          workingDirectory = line.slice("WorkingDirectory=".length).trim();
+        } else if (line.startsWith("Environment=")) {
+          const raw = line.slice("Environment=".length).trim();
+          const parsed = parseSystemdEnvAssignment(raw);
+          if (parsed) {
+            inlineEnvironment[parsed.key] = parsed.value;
+          }
+        } else if (line.startsWith("EnvironmentFile=")) {
+          const raw = line.slice("EnvironmentFile=".length).trim();
+          if (raw) {
+            environmentFileSpecs.push(raw);
+          }
         }
       }
+      if (!execStart) {
+        return null;
+      }
+      const environmentFromFiles = await resolveSystemdEnvironmentFiles({
+        environmentFileSpecs,
+        env,
+        unitPath,
+      });
+      const mergedEnvironment = {
+        ...inlineEnvironment,
+        ...environmentFromFiles.environment,
+      };
+      const mergedEnvironmentSources = {
+        ...buildEnvironmentValueSources(inlineEnvironment, "inline"),
+        ...buildEnvironmentValueSources(environmentFromFiles.environment, "file"),
+      };
+      const programArguments = parseSystemdExecStart(execStart);
+      return {
+        programArguments,
+        ...(workingDirectory ? { workingDirectory } : {}),
+        ...(Object.keys(mergedEnvironment).length > 0 ? { environment: mergedEnvironment } : {}),
+        ...(Object.keys(mergedEnvironmentSources).length > 0
+          ? { environmentValueSources: mergedEnvironmentSources }
+          : {}),
+        sourcePath: unitPath,
+      };
+    } catch {
+      continue;
     }
-    if (!execStart) {
-      return null;
-    }
-    const environmentFromFiles = await resolveSystemdEnvironmentFiles({
-      environmentFileSpecs,
-      env,
-      unitPath,
-    });
-    const mergedEnvironment = {
-      ...inlineEnvironment,
-      ...environmentFromFiles.environment,
-    };
-    const mergedEnvironmentSources = {
-      ...buildEnvironmentValueSources(inlineEnvironment, "inline"),
-      ...buildEnvironmentValueSources(environmentFromFiles.environment, "file"),
-    };
-    const programArguments = parseSystemdExecStart(execStart);
-    return {
-      programArguments,
-      ...(workingDirectory ? { workingDirectory } : {}),
-      ...(Object.keys(mergedEnvironment).length > 0 ? { environment: mergedEnvironment } : {}),
-      ...(Object.keys(mergedEnvironmentSources).length > 0
-        ? { environmentValueSources: mergedEnvironmentSources }
-        : {}),
-      sourcePath: unitPath,
-    };
-  } catch {
-    return null;
   }
+  return null;
 }
 
 function buildEnvironmentValueSources(
@@ -267,6 +301,17 @@ async function execSystemctl(
   args: string[],
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   return await execFileUtf8("systemctl", args);
+}
+
+async function execSystemctlForScope(
+  env: GatewayServiceEnv,
+  scope: "user" | "system",
+  args: string[],
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  if (scope === "system") {
+    return await execSystemctl(args);
+  }
+  return await execSystemctlUser(env, args);
 }
 
 function readSystemctlDetail(result: { stdout: string; stderr: string }): string {
@@ -435,10 +480,22 @@ async function writeSystemdUnit({
   workingDirectory,
   environment,
   description,
-}: Omit<GatewayServiceInstallArgs, "stdout">): Promise<{ unitPath: string; backedUp: boolean }> {
+}: Omit<GatewayServiceInstallArgs, "stdout">): Promise<{
+  unitPath: string;
+  backedUp: boolean;
+  scope: "user" | "system";
+}> {
   await assertSystemdAvailable(env);
 
-  const unitPath = resolveSystemdUnitPath(env);
+  const existing = await resolveSystemdStatusUnit(env);
+  const isRoot = env.USER === "root" || env.LOGNAME === "root";
+  const scope = existing ? existing.scope : isRoot ? "system" : "user";
+  const unitPath = existing
+    ? existing.unitPath
+    : scope === "system"
+      ? resolveSystemdSystemUnitPath(env)
+      : resolveSystemdUnitPath(env);
+
   await fs.mkdir(path.dirname(unitPath), { recursive: true });
 
   // Preserve user customizations: back up existing unit file before overwriting.
@@ -487,7 +544,7 @@ async function writeSystemdUnit({
     environmentFiles,
   });
   await fs.writeFile(unitPath, unit, "utf8");
-  return { unitPath, backedUp };
+  return { unitPath, backedUp, scope };
 }
 
 async function writeSystemdGatewayEnvironmentFile(params: {
@@ -538,20 +595,23 @@ export async function stageSystemdService({
   return { unitPath };
 }
 
-async function activateSystemdService(params: { env: GatewayServiceEnv }) {
+async function activateSystemdService(params: {
+  env: GatewayServiceEnv;
+  scope: "user" | "system";
+}) {
   const serviceName = resolveGatewaySystemdServiceName(params.env.OPENCLAW_PROFILE);
   const unitName = `${serviceName}.service`;
-  const reload = await execSystemctlUser(params.env, ["daemon-reload"]);
+  const reload = await execSystemctlForScope(params.env, params.scope, ["daemon-reload"]);
   if (reload.code !== 0) {
     throw new Error(`systemctl daemon-reload failed: ${reload.stderr || reload.stdout}`.trim());
   }
 
-  const enable = await execSystemctlUser(params.env, ["enable", unitName]);
+  const enable = await execSystemctlForScope(params.env, params.scope, ["enable", unitName]);
   if (enable.code !== 0) {
     throw new Error(`systemctl enable failed: ${enable.stderr || enable.stdout}`.trim());
   }
 
-  const restart = await execSystemctlUser(params.env, ["restart", unitName]);
+  const restart = await execSystemctlForScope(params.env, params.scope, ["restart", unitName]);
   if (restart.code !== 0) {
     throw new Error(`systemctl restart failed: ${restart.stderr || restart.stdout}`.trim());
   }
@@ -560,8 +620,8 @@ async function activateSystemdService(params: { env: GatewayServiceEnv }) {
 export async function installSystemdService(
   args: GatewayServiceInstallArgs,
 ): Promise<{ unitPath: string }> {
-  const { unitPath, backedUp } = await writeSystemdUnit(args);
-  await activateSystemdService({ env: args.env });
+  const { unitPath, backedUp, scope } = await writeSystemdUnit(args);
+  await activateSystemdService({ env: args.env, scope });
   writeFormattedLines(
     args.stdout,
     [
@@ -645,18 +705,14 @@ export async function restartSystemdService({
 
 export async function isSystemdServiceEnabled(args: GatewayServiceEnvArgs): Promise<boolean> {
   const env = args.env ?? process.env;
-  try {
-    await fs.access(resolveSystemdUnitPath(env));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return false;
-    }
-    throw error;
+  const resolvedUnit = await resolveSystemdStatusUnit(env);
+  if (!resolvedUnit) {
+    return false;
   }
 
   const serviceName = resolveSystemdServiceName(env);
   const unitName = `${serviceName}.service`;
-  const res = await execSystemctlUser(env, ["is-enabled", unitName]);
+  const res = await execSystemctlForScope(env, resolvedUnit.scope, ["is-enabled", unitName]);
   if (res.code === 0) {
     return true;
   }
@@ -670,17 +726,20 @@ export async function isSystemdServiceEnabled(args: GatewayServiceEnvArgs): Prom
 export async function readSystemdServiceRuntime(
   env: GatewayServiceEnv = process.env as GatewayServiceEnv,
 ): Promise<GatewayServiceRuntime> {
-  try {
-    await assertSystemdAvailable(env);
-  } catch (err) {
-    return {
-      status: "unknown",
-      detail: formatErrorMessage(err),
-    };
+  const resolvedUnit = await resolveSystemdStatusUnit(env);
+  if (!resolvedUnit) {
+    try {
+      await assertSystemdAvailable(env);
+    } catch (err) {
+      return {
+        status: "unknown",
+        detail: formatErrorMessage(err),
+      };
+    }
   }
   const serviceName = resolveSystemdServiceName(env);
   const unitName = `${serviceName}.service`;
-  const res = await execSystemctlUser(env, [
+  const res = await execSystemctlForScope(env, resolvedUnit?.scope ?? "user", [
     "show",
     unitName,
     "--no-page",
