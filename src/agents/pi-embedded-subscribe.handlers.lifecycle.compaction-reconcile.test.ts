@@ -94,7 +94,7 @@ function createLifecycleContext(params: {
 }
 
 describe("createEmbeddedPiSessionEventHandler compaction reconciliation", () => {
-  it("reconciles sessions.json on routed auto_compaction_end success", async () => {
+  it("reconciles sessions.json on routed compaction_end success", async () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-lifecycle-compaction-"));
     const storePath = path.join(tmp, "sessions.json");
     const sessionKey = "main";
@@ -111,11 +111,11 @@ describe("createEmbeddedPiSessionEventHandler compaction reconciliation", () => 
     });
     const handleEvent = createEmbeddedPiSessionEventHandler(ctx);
 
-    handleEvent({ type: "auto_compaction_start" });
+    handleEvent({ type: "compaction_start" });
     expect(ctx.state.compactionInFlight).toBe(true);
 
     handleEvent({
-      type: "auto_compaction_end",
+      type: "compaction_end",
       willRetry: false,
       aborted: false,
       result: { kept: 12 },
