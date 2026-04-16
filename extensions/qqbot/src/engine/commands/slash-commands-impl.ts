@@ -7,7 +7,6 @@
  */
 
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { debugLog } from "../utils/log.js";
 import { getHomeDir, getQQBotDataDir, isWindows } from "../utils/platform.js";
@@ -33,26 +32,6 @@ export function registerVersionResolver(fn: () => string): void {
 function resolveRuntimeServiceVersion(): string {
   return _resolveVersion?.() ?? "unknown";
 }
-const require = createRequire(import.meta.url);
-const PACKAGE_JSON_CANDIDATES = [
-  "../package.json",
-  "./package.json",
-  "../../package.json",
-] as const;
-
-function readPluginVersion(): string {
-  for (const candidate of PACKAGE_JSON_CANDIDATES) {
-    try {
-      const version = (require(candidate) as { version?: unknown }).version;
-      if (typeof version === "string" && version.trim().length > 0) {
-        return version;
-      }
-    } catch {
-      // Ignore missing candidate paths across source and bundled layouts.
-    }
-  }
-  return "unknown";
-}
 
 // Re-export core types for backward compatibility.
 export type {
@@ -63,8 +42,15 @@ export type {
   QueueSnapshot,
 } from "./slash-commands.js";
 
-// Read the package version from package.json.
-const PLUGIN_VERSION = readPluginVersion();
+// Plugin version — injected by the outer layer via registerPluginVersion().
+let PLUGIN_VERSION = "unknown";
+
+/** Register the plugin version — called by the outer layer. */
+export function registerPluginVersion(version: string): void {
+  if (version) {
+    PLUGIN_VERSION = version;
+  }
+}
 
 const QQBOT_PLUGIN_GITHUB_URL = "https://github.com/openclaw/openclaw/tree/main/extensions/qqbot";
 const QQBOT_UPGRADE_GUIDE_URL = "https://q.qq.com/qqbot/openclaw/upgrade.html";
