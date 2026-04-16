@@ -92,6 +92,7 @@ describe("sessions.send completed subagent follow-up status", () => {
       chatAbortControllers: new Map(),
       broadcastToConnIds,
       getSessionEventSubscriberConnIds: () => new Set(["conn-1"]),
+      getSessionMessageSubscriberConnIds: () => new Set(["conn-1"]),
     } as unknown as GatewayRequestContext;
 
     await sessionsHandlers["sessions.send"]({
