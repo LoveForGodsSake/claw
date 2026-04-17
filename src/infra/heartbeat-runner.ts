@@ -507,6 +507,7 @@ type HeartbeatPreflight = HeartbeatReasonFlags & {
   skipReason?: HeartbeatSkipReason;
   tasks?: HeartbeatTask[];
   heartbeatFileContent?: string;
+  baseSessionEvents?: ReturnType<typeof peekSystemEventEntries>;
 };
 
 function resolveHeartbeatReasonFlags(reason?: string): HeartbeatReasonFlags {
@@ -532,18 +533,48 @@ async function resolveHeartbeatPreflight(params: {
     params.heartbeat,
     params.forcedSessionKey,
   );
-  const pendingEventEntries = peekSystemEventEntries(session.sessionKey);
-  const turnSourceDeliveryContext = resolveSystemEventDeliveryContext(pendingEventEntries);
-  const hasTaggedCronEvents = pendingEventEntries.some((event) =>
-    event.contextKey?.startsWith("cron:"),
-  );
+
+  // When isolated sessions are enabled, peek events from the isolated session key instead
+  // of the base session key to ensure proper event isolation
+  const preflightIsolatedSession = params.heartbeat?.isolatedSession === true;
+  let sessionKeyForEvents = session.sessionKey;
+  if (preflightIsolatedSession && !params.forcedSessionKey) {
+    // Create the isolated session key using the same logic as the execution phase
+    const { isolatedSessionKey } = resolveIsolatedHeartbeatSessionKey({
+      sessionKey: session.sessionKey,
+      configuredSessionKey: session.sessionKey,
+      sessionEntry: session.entry,
+    });
+    sessionKeyForEvents = isolatedSessionKey;
+  }
+
+  const pendingEventEntries = peekSystemEventEntries(sessionKeyForEvents);
+  // For cron events, always check the base session even when isolated sessions are enabled
+  // because cron events should be visible across session boundaries
+  const baseSessionEvents = preflightIsolatedSession
+    ? peekSystemEventEntries(session.sessionKey)
+    : [];
+  const hasTaggedCronEvents = (
+    preflightIsolatedSession ? baseSessionEvents : pendingEventEntries
+  ).some((event) => event.contextKey?.startsWith("cron:"));
+  // Merge events for inspection: isolated session events + base session cron events
+  const allPendingEventEntries = preflightIsolatedSession
+    ? [
+        ...pendingEventEntries,
+        ...baseSessionEvents.filter((event) => event.contextKey?.startsWith("cron:")),
+      ]
+    : pendingEventEntries;
+  const turnSourceDeliveryContext = resolveSystemEventDeliveryContext(allPendingEventEntries);
   const hasWakeRequestedEvents = pendingEventEntries.some((event) => event.wakeRequested);
   // For isolated heartbeat sessions, exclude wake events from base-session inspection
   // because isolated sessions run on `:heartbeat` keys and cannot drain base-session events
   const useIsolatedSession = params.heartbeat?.isolatedSession === true;
   const canConsumeWakeEvents = !useIsolatedSession && hasWakeRequestedEvents;
   const shouldInspectPendingEvents =
-    reasonFlags.isExecEventReason || reasonFlags.isCronEventReason || hasTaggedCronEvents;
+    reasonFlags.isExecEventReason ||
+    reasonFlags.isCronEventReason ||
+    hasTaggedCronEvents ||
+    reasonFlags.isWakeReason;
   const shouldBypassFileGates =
     reasonFlags.isExecEventReason ||
     reasonFlags.isCronEventReason ||
@@ -552,10 +583,11 @@ async function resolveHeartbeatPreflight(params: {
   const basePreflight = {
     ...reasonFlags,
     session,
-    pendingEventEntries,
+    pendingEventEntries: allPendingEventEntries,
     turnSourceDeliveryContext,
     hasTaggedCronEvents,
     shouldInspectPendingEvents,
+    baseSessionEvents: preflightIsolatedSession ? baseSessionEvents : undefined,
   } satisfies Omit<HeartbeatPreflight, "skipReason">;
 
   if (shouldBypassFileGates) {
@@ -936,7 +968,26 @@ export async function runHeartbeatOnce(opts: {
     if (!preflight.shouldInspectPendingEvents || preflight.pendingEventEntries.length === 0) {
       return;
     }
-    consumeSystemEventEntries(sessionKey, preflight.pendingEventEntries);
+    // For isolated sessions, consume events from both the isolated session and base session
+    if (useIsolatedSession && preflight.baseSessionEvents) {
+      // Consume isolated session events
+      const isolatedEvents = preflight.pendingEventEntries.filter(
+        (event) => !event.contextKey?.startsWith("cron:"),
+      );
+      if (isolatedEvents.length > 0) {
+        consumeSystemEventEntries(runSessionKey, isolatedEvents);
+      }
+      // Consume base session cron events
+      const cronEvents = preflight.baseSessionEvents.filter((event) =>
+        event.contextKey?.startsWith("cron:"),
+      );
+      if (cronEvents.length > 0) {
+        consumeSystemEventEntries(preflight.session.sessionKey, cronEvents);
+      }
+    } else {
+      // Normal case: consume all events from the session
+      consumeSystemEventEntries(sessionKey, preflight.pendingEventEntries);
+    }
   };
 
   const ctx = {

@@ -254,6 +254,7 @@ describe("node exec events", () => {
         sessionKey: "agent:main:main",
         contextKey: "exec:run-dup-finished",
         trusted: false,
+        wakeRequested: true,
       },
     );
   });
