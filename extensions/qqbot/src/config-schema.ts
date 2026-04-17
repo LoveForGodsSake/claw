@@ -13,23 +13,6 @@ const AudioFormatPolicySchema = z
   })
   .optional();
 
-const QQBotSpeechQueryParamsSchema = z.record(z.string(), z.string()).optional();
-
-const QQBotTtsSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    provider: z.string().optional(),
-    baseUrl: z.string().optional(),
-    apiKey: z.string().optional(),
-    model: z.string().optional(),
-    voice: z.string().optional(),
-    authStyle: z.enum(["bearer", "api-key"]).optional(),
-    queryParams: QQBotSpeechQueryParamsSchema,
-    speed: z.number().optional(),
-  })
-  .strict()
-  .optional();
-
 const QQBotSttSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -53,6 +36,17 @@ const QQBotStreamingSchema = z
   ])
   .optional();
 
+const QQBotExecApprovalsSchema = z
+  .object({
+    enabled: z.union([z.boolean(), z.literal("auto")]).optional(),
+    approvers: z.array(z.string()).optional(),
+    agentFilter: z.array(z.string()).optional(),
+    sessionFilter: z.array(z.string()).optional(),
+    target: z.enum(["dm", "channel", "both"]).optional(),
+  })
+  .strict()
+  .optional();
+
 const QQBotAccountSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -69,11 +63,11 @@ const QQBotAccountSchema = z
     upgradeUrl: z.string().optional(),
     upgradeMode: z.enum(["doc", "hot-reload"]).optional(),
     streaming: QQBotStreamingSchema,
+    execApprovals: QQBotExecApprovalsSchema,
   })
   .passthrough();
 
 export const QQBotConfigSchema = QQBotAccountSchema.extend({
-  tts: QQBotTtsSchema,
   stt: QQBotSttSchema,
   accounts: z.object({}).catchall(QQBotAccountSchema.passthrough()).optional(),
   defaultAccount: z.string().optional(),

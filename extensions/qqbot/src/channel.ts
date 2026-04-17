@@ -1,15 +1,21 @@
+import { getExecApprovalReplyMetadata } from "openclaw/plugin-sdk/approval-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
 import type { ChannelPlugin } from "openclaw/plugin-sdk/core";
-import { initApiConfig } from "./api.js";
+// Register the PlatformAdapter before any core/ module is used.
+import "./bootstrap-adapter.js";
+import { getQQBotApprovalCapability } from "./approval-native.js";
 import { qqbotConfigAdapter, qqbotMeta, qqbotSetupAdapterShared } from "./channel-config-shared.js";
 import { qqbotChannelConfigSchema } from "./config-schema.js";
 import { DEFAULT_ACCOUNT_ID, resolveQQBotAccount } from "./config.js";
+import { clearAccountCredentials } from "./engine/config/credentials.js";
+import {
+  normalizeTarget as coreNormalizeTarget,
+  looksLikeQQBotTarget,
+} from "./engine/messaging/target-parser.js";
 import { getQQBotRuntime } from "./runtime.js";
 import { qqbotSetupWizard } from "./setup-surface.js";
-// Re-export text helpers so existing consumers of channel.ts are unaffected.
-// The canonical definition lives in text-utils.ts to avoid a circular
-// dependency: channel.ts → (dynamic) gateway.ts → outbound-deliver.ts → channel.ts.
-export { chunkText, TEXT_CHUNK_LIMIT } from "./text-utils.js";
+// Re-export text helpers from core/.
+export { chunkText, TEXT_CHUNK_LIMIT } from "./engine/utils/text-chunk.js";
 import type { ResolvedQQBotAccount } from "./types.js";
 
 // Shared promise so concurrent multi-account startups serialize the dynamic
@@ -18,6 +24,29 @@ let _gatewayModulePromise: Promise<typeof import("./gateway.js")> | undefined;
 function loadGatewayModule(): Promise<typeof import("./gateway.js")> {
   _gatewayModulePromise ??= import("./gateway.js");
   return _gatewayModulePromise;
+}
+
+const EXEC_APPROVAL_COMMAND_RE =
+  /\/approve(?:@[^\s]+)?\s+[A-Za-z0-9][A-Za-z0-9._:-]*\s+(?:allow-once|allow-always|always|deny)\b/i;
+
+function shouldSuppressLocalQQBotApprovalPrompt(params: {
+  cfg: OpenClawConfig;
+  accountId?: string | null;
+  payload: { text?: string; channelData?: unknown };
+  hint?: { kind: "approval-pending" | "approval-resolved"; approvalKind: "exec" | "plugin" };
+}): boolean {
+  if (params.hint?.kind !== "approval-pending" || params.hint.approvalKind !== "exec") {
+    return false;
+  }
+  const account = resolveQQBotAccount(params.cfg, params.accountId);
+  if (!account.enabled || account.secretSource === "none") {
+    return false;
+  }
+  if (getExecApprovalReplyMetadata(params.payload as never)) {
+    return true;
+  }
+  const text = typeof params.payload.text === "string" ? params.payload.text : "";
+  return EXEC_APPROVAL_COMMAND_RE.test(text);
 }
 
 export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
@@ -40,6 +69,7 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
   reload: { configPrefixes: ["channels.qqbot"] },
   configSchema: qqbotChannelConfigSchema,
 
+  approvalCapability: getQQBotApprovalCapability(),
   config: {
     ...qqbotConfigAdapter,
   },
@@ -48,39 +78,10 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
   },
   messaging: {
     /** Normalize common QQ Bot target formats into the canonical qqbot:... form. */
-    normalizeTarget: (target: string): string | undefined => {
-      const id = target.replace(/^qqbot:/i, "");
-      if (id.startsWith("c2c:") || id.startsWith("group:") || id.startsWith("channel:")) {
-        return `qqbot:${id}`;
-      }
-      const openIdHexPattern = /^[0-9a-fA-F]{32}$/;
-      if (openIdHexPattern.test(id)) {
-        return `qqbot:c2c:${id}`;
-      }
-      const openIdUuidPattern =
-        /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-      if (openIdUuidPattern.test(id)) {
-        return `qqbot:c2c:${id}`;
-      }
-
-      return undefined;
-    },
+    normalizeTarget: coreNormalizeTarget,
     targetResolver: {
       /** Return true when the id looks like a QQ Bot target. */
-      looksLikeId: (id: string): boolean => {
-        if (/^qqbot:(c2c|group|channel):/i.test(id)) {
-          return true;
-        }
-        if (/^(c2c|group|channel):/i.test(id)) {
-          return true;
-        }
-        if (/^[0-9a-fA-F]{32}$/.test(id)) {
-          return true;
-        }
-        const openIdPattern =
-          /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-        return openIdPattern.test(id);
-      },
+      looksLikeId: looksLikeQQBotTarget,
       hint: "QQ Bot target format: qqbot:c2c:openid (direct) or qqbot:group:groupid (group)",
     },
   },
@@ -89,11 +90,17 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
     chunker: (text, limit) => getQQBotRuntime().channel.text.chunkMarkdownText(text, limit),
     chunkerMode: "markdown",
     textChunkLimit: 5000,
+    shouldSuppressLocalPayloadPrompt: ({ cfg, accountId, payload, hint }) =>
+      shouldSuppressLocalQQBotApprovalPrompt({
+        cfg,
+        accountId,
+        payload,
+        hint,
+      }),
     sendText: async ({ to, text, accountId, replyToId, cfg }) => {
       const account = resolveQQBotAccount(cfg, accountId);
-      const { sendText } = await import("./outbound.js");
-      initApiConfig(account.appId, { markdownSupport: account.markdownSupport });
-      const result = await sendText({ to, text, accountId, replyToId, account });
+      const { sendText } = await import("./engine/messaging/outbound.js");
+      const result = await sendText({ to, text, accountId, replyToId, account: account as never });
       return {
         channel: "qqbot" as const,
         messageId: result.messageId ?? "",
@@ -102,15 +109,14 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
     },
     sendMedia: async ({ to, text, mediaUrl, accountId, replyToId, cfg }) => {
       const account = resolveQQBotAccount(cfg, accountId);
-      const { sendMedia } = await import("./outbound.js");
-      initApiConfig(account.appId, { markdownSupport: account.markdownSupport });
+      const { sendMedia } = await import("./engine/messaging/outbound.js");
       const result = await sendMedia({
         to,
         text: text ?? "",
         mediaUrl: mediaUrl ?? "",
         accountId,
         replyToId,
-        account,
+        account: account as never,
       });
       return {
         channel: "qqbot" as const,
@@ -137,6 +143,7 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
         abortSignal,
         cfg,
         log,
+        channelRuntime: ctx.channelRuntime as never,
         onReady: () => {
           log?.info(`[qqbot:${account.accountId}] Gateway ready`);
           ctx.setStatus({
@@ -156,55 +163,20 @@ export const qqbotPlugin: ChannelPlugin<ResolvedQQBotAccount> = {
       });
     },
     logoutAccount: async ({ accountId, cfg }) => {
-      const nextCfg = { ...cfg } as OpenClawConfig;
-      const nextQQBot = cfg.channels?.qqbot ? { ...cfg.channels.qqbot } : undefined;
-      let cleared = false;
-      let changed = false;
+      const { nextCfg, cleared, changed } = clearAccountCredentials(
+        cfg as unknown as Record<string, unknown>,
+        accountId,
+      );
 
-      if (nextQQBot) {
-        const qqbot = nextQQBot as Record<string, unknown>;
-        if (accountId === DEFAULT_ACCOUNT_ID) {
-          if (qqbot.clientSecret) {
-            delete qqbot.clientSecret;
-            cleared = true;
-            changed = true;
-          }
-          if (qqbot.clientSecretFile) {
-            delete qqbot.clientSecretFile;
-            cleared = true;
-            changed = true;
-          }
-        }
-        const accounts = qqbot.accounts as Record<string, Record<string, unknown>> | undefined;
-        if (accounts && accountId in accounts) {
-          const entry = accounts[accountId] as Record<string, unknown> | undefined;
-          if (entry && "clientSecret" in entry) {
-            delete entry.clientSecret;
-            cleared = true;
-            changed = true;
-          }
-          if (entry && "clientSecretFile" in entry) {
-            delete entry.clientSecretFile;
-            cleared = true;
-            changed = true;
-          }
-          if (entry && Object.keys(entry).length === 0) {
-            delete accounts[accountId];
-            changed = true;
-          }
-        }
-      }
-
-      if (changed && nextQQBot) {
-        nextCfg.channels = { ...nextCfg.channels, qqbot: nextQQBot };
+      if (changed) {
         const runtime = getQQBotRuntime();
         const configApi = runtime.config as {
           writeConfigFile: (cfg: OpenClawConfig) => Promise<void>;
         };
-        await configApi.writeConfigFile(nextCfg);
+        await configApi.writeConfigFile(nextCfg as OpenClawConfig);
       }
 
-      const resolved = resolveQQBotAccount(changed ? nextCfg : cfg, accountId);
+      const resolved = resolveQQBotAccount((changed ? nextCfg : cfg) as OpenClawConfig, accountId);
       const loggedOut = resolved.secretSource === "none";
       const envToken = Boolean(process.env.QQBOT_CLIENT_SECRET);
 
