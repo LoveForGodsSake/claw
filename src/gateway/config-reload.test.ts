@@ -6,7 +6,7 @@ import type { ConfigFileSnapshot, ConfigWriteNotification, OpenClawConfig } from
 import type { PluginInstallRecord } from "../config/types.plugins.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
 import { createTestRegistry } from "../test-utils/channel-plugins.js";
-import { isPluginInstallRecordMetadataPath } from "./config-reload-plan.js";
+import { listPluginInstallRecordMetadataOnlyPaths } from "./config-reload-plan.js";
 import {
   buildGatewayReloadPlan,
   diffConfigPaths,
@@ -87,19 +87,72 @@ describe("diffConfigPaths", () => {
   });
 });
 
-describe("isPluginInstallRecordMetadataPath", () => {
-  it("treats install record timestamp leaves as metadata-only (#49474)", () => {
-    expect(isPluginInstallRecordMetadataPath("plugins.installs.lossless-claw.resolvedAt")).toBe(true);
-    expect(isPluginInstallRecordMetadataPath("plugins.installs.lossless-claw.installedAt")).toBe(true);
+describe("listPluginInstallRecordMetadataOnlyPaths", () => {
+  it("returns install-record timestamp leaves when metadata is the only change (#49474)", () => {
+    const initialInstall: PluginInstallRecord = {
+      source: "npm",
+      resolvedAt: "2026-01-01T00:00:00.000Z",
+      installedAt: "2026-01-01T00:00:00.000Z",
+    };
+
     expect(
-      isPluginInstallRecordMetadataPath("plugins.installs.@scoped/pkg.resolvedAt"),
-    ).toBe(true);
+      listPluginInstallRecordMetadataOnlyPaths({
+        prevInstalls: {
+          "lossless-claw": initialInstall,
+          "@scoped/pkg": initialInstall,
+        },
+        nextInstalls: {
+          "lossless-claw": {
+            ...initialInstall,
+            resolvedAt: "2026-03-17T21:01:05.607Z",
+            installedAt: "2026-03-17T21:01:29.442Z",
+          },
+          "@scoped/pkg": {
+            ...initialInstall,
+            resolvedAt: "2026-03-18T00:00:00.000Z",
+          },
+        },
+      }),
+    ).toEqual(
+      new Set([
+        "plugins.installs.lossless-claw.resolvedAt",
+        "plugins.installs.lossless-claw.installedAt",
+        "plugins.installs.@scoped/pkg.resolvedAt",
+      ]),
+    );
   });
 
-  it("does not treat other plugins.installs fields as metadata-only", () => {
-    expect(isPluginInstallRecordMetadataPath("plugins.installs.foo.version")).toBe(false);
-    expect(isPluginInstallRecordMetadataPath("plugins.entries.foo")).toBe(false);
-    expect(isPluginInstallRecordMetadataPath("plugins.installs")).toBe(false);
+  it("does not suppress whole-record changes for dotted plugin ids ending in metadata names", () => {
+    const suppressed = listPluginInstallRecordMetadataOnlyPaths({
+      prevInstalls: {},
+      nextInstalls: {
+        "demo.resolvedAt": { source: "npm", version: "1.0.0" },
+        "demo.installedAt": { source: "npm", version: "1.0.0" },
+      },
+    });
+
+    expect(suppressed).toEqual(new Set());
+  });
+
+  it("does not treat non-metadata install fields as metadata-only", () => {
+    const initialInstall: PluginInstallRecord = {
+      source: "npm",
+      version: "1.0.0",
+      resolvedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    expect(
+      listPluginInstallRecordMetadataOnlyPaths({
+        prevInstalls: { demo: initialInstall },
+        nextInstalls: {
+          demo: {
+            ...initialInstall,
+            version: "2.0.0",
+            resolvedAt: "2026-03-18T00:00:00.000Z",
+          },
+        },
+      }),
+    ).toEqual(new Set());
   });
 });
 

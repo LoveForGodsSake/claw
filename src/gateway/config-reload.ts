@@ -10,7 +10,7 @@ import { formatConfigIssueLines } from "../config/issue-format.js";
 import { isPlainObject } from "../utils.js";
 import {
   buildGatewayReloadPlan,
-  isPluginInstallRecordMetadataPath,
+  listPluginInstallRecordMetadataOnlyPaths,
   type GatewayReloadPlan,
 } from "./config-reload-plan.js";
 
@@ -162,9 +162,13 @@ export function startGatewayConfigReloader(opts: {
 
   const applySnapshot = async (nextConfig: OpenClawConfig) => {
     const rawChangedPaths = diffConfigPaths(currentConfig, nextConfig);
+    const suppressedMetadataPaths = listPluginInstallRecordMetadataOnlyPaths({
+      prevInstalls: currentConfig.plugins?.installs,
+      nextInstalls: nextConfig.plugins?.installs,
+    });
     currentConfig = nextConfig;
     settings = resolveGatewayReloadSettings(nextConfig);
-    const changedPaths = rawChangedPaths.filter((path) => !isPluginInstallRecordMetadataPath(path));
+    const changedPaths = rawChangedPaths.filter((path) => !suppressedMetadataPaths.has(path));
     if (changedPaths.length === 0) {
       if (rawChangedPaths.length > 0) {
         opts.log.info(
