@@ -157,6 +157,14 @@ function splitFirstBatchStatement(rawLine: string): BatchStatementSplit {
         remainder: rawLine.slice(index + 2).trim(),
       };
     }
+    // Single `|` is CMD pipe; split so prologue directives (setlocal, set, …) do not
+    // hide the real command on the same line (e.g. `setlocal … | node gateway.js`).
+    if (current === "|") {
+      return {
+        statement: rawLine.slice(0, index).trim(),
+        remainder: rawLine.slice(index + 1).trim(),
+      };
+    }
     if (current === "&" && rawLine[index - 1] !== ">") {
       return {
         statement: rawLine.slice(0, index).trim(),

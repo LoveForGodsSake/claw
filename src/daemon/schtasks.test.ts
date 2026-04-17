@@ -327,6 +327,21 @@ describe("readScheduledTaskCommand", () => {
     );
   });
 
+  it("parses the real command when setlocal shares a line with single-pipe chaining", async () => {
+    await withScheduledTaskScript(
+      {
+        scriptLines: ["@echo off", "setlocal enabledelayedexpansion | node gateway.js --port 18789"],
+      },
+      async (env) => {
+        const result = await readScheduledTaskCommand(env);
+        expect(result).toEqual({
+          programArguments: ["node", "gateway.js", "--port", "18789"],
+          sourcePath: resolveTaskScriptPath(env),
+        });
+      },
+    );
+  });
+
   it("parses the real command when endlocal shares a line with a fallback command", async () => {
     await withScheduledTaskScript(
       {
