@@ -140,7 +140,7 @@ export function shouldSkipPreferredPluginAutoEnable(params: {
   const getPreferredOverIds = (candidate: PluginAutoEnableCandidate): string[] => {
     const cacheKey = getPluginAutoEnableCandidateCacheKey(candidate);
     const cached = preferOverCache.get(cacheKey);
-    if (cached) {
+    if (cached !== undefined) {
       return cached;
     }
     const resolved = resolvePreferredOverIds(candidate, params.env, params.registry);
