@@ -92,14 +92,6 @@ function createCliRegistry(params?: {
   };
 }
 
-function createEmptyCliRegistry(params?: { diagnostics?: Array<{ message: string }> }) {
-  return {
-    cliRegistrars: [],
-    plugins: [],
-    diagnostics: params?.diagnostics ?? [],
-  };
-}
-
 function createAutoEnabledCliFixture() {
   const rawConfig = {
     plugins: {},
