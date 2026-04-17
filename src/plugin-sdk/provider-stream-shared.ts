@@ -428,6 +428,7 @@ export {
 } from "../agents/pi-embedded-runner/bedrock-stream-wrappers.js";
 export {
   createMoonshotThinkingWrapper,
+  resolveMoonshotThinkingKeep,
   resolveMoonshotThinkingType,
 } from "../agents/pi-embedded-runner/moonshot-thinking-stream-wrappers.js";
 export { streamWithPayloadPatch };
