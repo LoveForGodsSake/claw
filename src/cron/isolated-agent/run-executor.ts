@@ -1,3 +1,5 @@
+import { FailoverError } from "../../agents/failover-error.js";
+import { classifyFailoverReason } from "../../agents/pi-embedded-helpers.js";
 import type { SkillSnapshot } from "../../agents/skills.js";
 import type { ThinkLevel, VerboseLevel } from "../../auto-reply/thinking.js";
 import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
@@ -187,6 +189,25 @@ export function createCronPromptExecutor(params: {
         bootstrapPromptWarningSignaturesSeen = resolveBootstrapWarningSignaturesSeen(
           result.meta?.systemPromptReport,
         );
+        // Treat provider-level finish_reason:error as a failed attempt so the
+        // fallback chain continues to the next candidate. The provider returned
+        // HTTP 200 but signalled failure via stopReason; the fallback loop only
+        // detects failures via thrown exceptions. (#59524)
+        if (result.meta.stopReason === "error") {
+          const errorText =
+            result.meta.error?.message ??
+            result.payloads?.find((p) => p.isError)?.text ??
+            "";
+          const derivedReason = classifyFailoverReason(errorText) ?? "overloaded";
+          throw new FailoverError(
+            errorText || "Provider finish_reason: error",
+            {
+              reason: derivedReason,
+              provider: providerOverride,
+              model: modelOverride,
+            },
+          );
+        }
         return result;
       },
     });
