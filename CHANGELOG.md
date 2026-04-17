@@ -10,6 +10,7 @@ Docs: https://docs.openclaw.ai
 
 ### Fixes
 
+- Agents/ZAI: auto-inject an `X-Session-Id` request header on z.ai (GLM) provider calls from the agent `sessionId` so the z.ai load balancer keeps prefix-identical turns on the same inference node, raising prompt-cache hit rate for long sessions. Per ZhipuAI support team's recommended best practice for prompt cache stickiness; analogous to OpenAI's `prompt_cache_key` and xAI's `x-grok-conv-id`. No-ops for missing, empty, whitespace-only, or >256-char session ids.
 - Onboarding/non-interactive: preserve existing gateway auth tokens during re-onboard so active local gateway clients are not disconnected by an implicit token rotation. (#67821) Thanks @BKF-Gitty.
 - Gateway/hello-ok: always report negotiated auth metadata for successful shared-auth handshakes, including control-ui bypass coverage when no device token is issued. (#67810) Thanks @BunsDev.
 - OpenAI Codex/Responses: unify native Responses API capability detection so Codex OAuth requests emit the required `store: false` field on the native Responses path. (#67918) Thanks @obviyus.
