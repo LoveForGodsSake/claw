@@ -508,6 +508,7 @@ type HeartbeatPreflight = HeartbeatReasonFlags & {
   tasks?: HeartbeatTask[];
   heartbeatFileContent?: string;
   baseSessionEvents?: ReturnType<typeof peekSystemEventEntries>;
+  sessionKeyForEvents: string;
 };
 
 function resolveHeartbeatReasonFlags(reason?: string): HeartbeatReasonFlags {
@@ -588,6 +589,7 @@ async function resolveHeartbeatPreflight(params: {
     hasTaggedCronEvents,
     shouldInspectPendingEvents,
     baseSessionEvents: preflightIsolatedSession ? baseSessionEvents : undefined,
+    sessionKeyForEvents,
   } satisfies Omit<HeartbeatPreflight, "skipReason">;
 
   if (shouldBypassFileGates) {
@@ -975,7 +977,11 @@ export async function runHeartbeatOnce(opts: {
         (event) => !event.contextKey?.startsWith("cron:"),
       );
       if (isolatedEvents.length > 0) {
-        consumeSystemEventEntries(runSessionKey, isolatedEvents);
+        // Consume events from the session key that was used for inspection.
+        // When forcedSessionKey is provided, events are peeked from the base session
+        // but we might be running in an isolated session. We must consume from
+        // the same queue that was inspected to avoid leaving stale events.
+        consumeSystemEventEntries(preflight.sessionKeyForEvents, isolatedEvents);
       }
       // Consume base session cron events
       const cronEvents = preflight.baseSessionEvents.filter((event) =>
