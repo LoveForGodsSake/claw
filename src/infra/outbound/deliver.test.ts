@@ -659,6 +659,40 @@ describe("deliverOutboundPayloads", () => {
     expect(results).toEqual([]);
   });
 
+  it("drops telegram <br>-only payload after sanitization converts it to \\n", async () => {
+    // Regression: sanitizeForPlainText converts <br> → "\n" before delivery.
+    // normalizeEmptyPayloadForDelivery must run on the sanitized payload so that
+    // the resulting whitespace-only text is caught and the payload dropped rather
+    // than forwarded to Telegram as a blank message (which causes a 400 error).
+    const sendText = vi.fn().mockResolvedValue({ channel: "telegram", messageId: "m1" });
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "telegram",
+          source: "test",
+          plugin: createOutboundTestPlugin({
+            id: "telegram",
+            outbound: {
+              deliveryMode: "direct",
+              sendText,
+              sanitizeText: ({ text }) => text.replace(/<br\s*\/?>/gi, "\n"),
+            },
+          }),
+        },
+      ]),
+    );
+
+    const results = await deliverOutboundPayloads({
+      cfg: { channels: { telegram: { botToken: "tok" } } },
+      channel: "telegram",
+      to: "123",
+      payloads: [{ text: "<br>" }],
+    });
+
+    expect(sendText).not.toHaveBeenCalled();
+    expect(results).toEqual([]);
+  });
+
   it("preserves fenced blocks for markdown chunkers in newline mode", async () => {
     const chunker = vi.fn((text: string) => (text ? [text] : []));
     const sendText = vi.fn().mockImplementation(async ({ text }: { text: string }) => ({

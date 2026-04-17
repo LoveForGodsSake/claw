@@ -48,6 +48,7 @@ vi.mock("../../../../src/hooks/internal-hooks.js", async () => {
 
 vi.resetModules();
 const { deliverReplies } = await import("./delivery.js");
+const { sendTelegramText } = await import("./delivery.send.js");
 
 vi.mock("grammy", () => ({
   API_CONSTANTS: {
@@ -617,6 +618,47 @@ describe("deliverReplies", () => {
       }),
     ).resolves.toEqual({ delivered: false });
     expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("skips empty last chunk when long response splits into multiple chunks", async () => {
+    // Scenario: large response split into 2 chunks where the last chunk is empty/whitespace.
+    // Before the fix: Telegram 400 "text must be non-empty" → "No response generated."
+    // After the fix: empty chunk is skipped silently; first chunk delivers successfully.
+    const { runtime, sendMessage, bot } = createSendMessageHarness(99);
+    // 3500 As (exactly at limit) + trailing whitespace: produces chunk1="A"*3500 (sent)
+    // and chunk2="   " (whitespace only, skipped by empty-text guard).
+    const longText = "A".repeat(3500) + "\n\n   ";
+    await deliverWith({
+      replies: [{ text: longText }],
+      runtime,
+      bot,
+      replyToMode: "off",
+      textLimit: 3500,
+    });
+    // sendMessage should only be called once — for the first non-empty chunk (not the trailing whitespace).
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles Telegram 400 text-must-be-non-empty error by silently skipping the chunk", async () => {
+    // Call sendTelegramText directly: whitespace-only text is pre-filtered by
+    // deliverTextReply before reaching sendTelegramText, so testing the 400
+    // error-handling path requires bypassing the higher-level filters.
+    // Use a zero-width space — it passes the htmlText.trim() guard (non-empty)
+    // but Telegram can still reject it as empty text.
+    const runtime = createRuntime();
+    const sendMessage = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error("Call to 'sendMessage' failed! (400: Bad Request: text must be non-empty)"),
+      );
+    const bot = createBot({ sendMessage });
+
+    // plainText is empty so hasFallbackText is false — triggers the silent-skip path.
+    const result = await sendTelegramText(bot, "123", "\u200B", runtime, {
+      plainText: "",
+    });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(result).toBeUndefined();
   });
 
   it("uses reply_to_message_id when quote text is provided", async () => {
