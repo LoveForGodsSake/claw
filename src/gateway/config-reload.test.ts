@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listChannelPlugins } from "../channels/plugins/index.js";
 import type { ChannelPlugin } from "../channels/plugins/types.js";
 import type { ConfigFileSnapshot, ConfigWriteNotification, OpenClawConfig } from "../config/config.js";
+import type { PluginInstallRecord } from "../config/types.plugins.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
 import { createTestRegistry } from "../test-utils/channel-plugins.js";
 import { isPluginInstallRecordMetadataPath } from "./config-reload-plan.js";
@@ -481,15 +482,16 @@ describe("startGatewayConfigReloader", () => {
   });
 
   it("ignores plugins.installs timestamp-only disk changes for reload (#49474)", async () => {
+    const initialInstall: PluginInstallRecord = {
+      source: "npm",
+      resolvedAt: "2026-01-01T00:00:00.000Z",
+      installedAt: "2026-01-01T00:00:00.000Z",
+    };
     const initialConfig: OpenClawConfig = {
       gateway: { reload: { debounceMs: 0 } },
       plugins: {
         installs: {
-          "lossless-claw": {
-            source: "npm",
-            resolvedAt: "2026-01-01T00:00:00.000Z",
-            installedAt: "2026-01-01T00:00:00.000Z",
-          },
+          "lossless-claw": initialInstall,
         },
       },
     };
@@ -498,7 +500,7 @@ describe("startGatewayConfigReloader", () => {
       plugins: {
         installs: {
           "lossless-claw": {
-            ...initialConfig.plugins?.installs?.["lossless-claw"],
+            ...initialInstall,
             resolvedAt: "2026-03-17T21:01:05.607Z",
             installedAt: "2026-03-17T21:01:29.442Z",
           },
@@ -513,6 +515,46 @@ describe("startGatewayConfigReloader", () => {
     expect(harness.onRestart).not.toHaveBeenCalled();
     expect(harness.log.info).toHaveBeenCalledWith(
       expect.stringContaining("config change suppressed (install-record metadata only:"),
+    );
+    await harness.reloader.stop();
+  });
+
+  it("does not restart when install timestamps change alongside noop metadata", async () => {
+    const initialInstall: PluginInstallRecord = {
+      source: "npm",
+      resolvedAt: "2026-01-01T00:00:00.000Z",
+      installedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const initialConfig: OpenClawConfig = {
+      gateway: { reload: { debounceMs: 0 } },
+      meta: { lastTouchedAt: "2026-01-01T00:00:00.000Z" },
+      plugins: {
+        installs: {
+          "lossless-claw": initialInstall,
+        },
+      },
+    };
+    const nextConfig: OpenClawConfig = {
+      ...initialConfig,
+      meta: { lastTouchedAt: "2026-03-17T21:02:00.000Z" },
+      plugins: {
+        installs: {
+          "lossless-claw": {
+            ...initialInstall,
+            resolvedAt: "2026-03-17T21:01:05.607Z",
+            installedAt: "2026-03-17T21:01:29.442Z",
+          },
+        },
+      },
+    };
+    const readSnapshot = vi.fn().mockResolvedValue(makeSnapshot({ config: nextConfig }));
+    const harness = createReloaderHarness(readSnapshot, { initialConfig });
+    harness.watcher.emit("change");
+    await vi.runOnlyPendingTimersAsync();
+    expect(harness.onRestart).not.toHaveBeenCalled();
+    expect(harness.onHotReload).toHaveBeenCalledTimes(1);
+    expect(harness.log.info).toHaveBeenCalledWith(
+      "config change detected; evaluating reload (meta.lastTouchedAt)",
     );
     await harness.reloader.stop();
   });
