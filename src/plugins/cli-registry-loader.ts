@@ -216,6 +216,10 @@ export async function loadPluginCliCommandRegistryWithContext(params: {
     { primaryCommand: params.primaryCommand },
     params.loaderOptions,
   );
+  // Full runtime load must precede the optional cli-metadata merge: we need runtime
+  // diagnostics for `hasIgnoredAsyncPluginRegistration`, and we need runtime CLI command
+  // roots so `preferMetadataCliRegistrarsForCommands` can keep richer runtime registrars
+  // when metadata only covers a subset of those roots (see cli.test.ts partial-coverage case).
   const runtimeRegistry = loadOpenClawPlugins(runtimeLoad.loadOptions);
   const shouldPreferScopedMetadata =
     (params.preferMetadataCommands?.length ?? 0) > 0 &&
