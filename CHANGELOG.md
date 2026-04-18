@@ -11,6 +11,7 @@ Docs: https://docs.openclaw.ai
 - Agents/openai-completions: always send `stream_options.include_usage` on streaming requests, so local and custom OpenAI-compatible backends report real context usage instead of showing 0%. (#68746) Thanks @kagura-agent.
 - Agents/nested lanes: scope nested agent work per target session so a long-running nested run on one session no longer head-of-line blocks unrelated sessions across the gateway. (#67785) Thanks @stainlu.
 - Agents/status: preserve carried-forward session token totals for providers that omit usage metadata, so `/status` and `openclaw sessions` keep showing the last known context usage instead of dropping back to unknown/0%. (#67695) Thanks @stainlu.
+- Plugins/allowlist warnings: stop saying `plugins.allow is empty` when the allowlist is actually populated but none of its entries match a discovered plugin id, and emit a specific mismatch warning pointing at the unknown entries so users can tell the difference between a missing allowlist and a misconfigured one (for example `allow: ["feishu"]` when the real plugin id is `openclaw-lark`). (#68352)
 
 ## 2026.4.19-beta.1
 
