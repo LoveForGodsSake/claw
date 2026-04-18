@@ -543,6 +543,8 @@ export async function runSetupWizard(
       const { warnIfModelConfigLooksOff } = await import("../commands/auth-choice.js");
       await warnIfModelConfigLooksOff(nextConfig, prompter);
     }
+  } else if (!authChoice) {
+    return;
   } else {
     const { applyAuthChoice, resolvePreferredProviderForAuthChoice, warnIfModelConfigLooksOff } =
       await import("../commands/auth-choice.js");

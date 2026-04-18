@@ -1,6 +1,6 @@
 import type { ChannelOutboundAdapter } from "../channels/plugins/outbound.types.js";
 import { readStringValue } from "../shared/string-coerce.js";
-
+export { resolveToolDeliveryPayload } from "../auto-reply/reply/reply-payloads.js";
 export type { MediaPayload, MediaPayloadInput } from "../channels/plugins/media-payload.js";
 export { buildMediaPayload } from "../channels/plugins/media-payload.js";
 export type { ReplyPayload } from "../auto-reply/reply-payload.js";

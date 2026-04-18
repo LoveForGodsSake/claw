@@ -62,7 +62,11 @@ export function parseTtsDirectives(
     return { cleanedText: text, overrides: {}, warnings: [], hasDirective: false };
   }
 
-  const providers = resolveDirectiveProviders(options);
+  let providers: SpeechProviderPlugin[] | null = null;
+  const getProviders = (): SpeechProviderPlugin[] => {
+    providers ??= resolveDirectiveProviders(options);
+    return providers;
+  };
   const overrides: TtsDirectiveOverrides = {};
   const warnings: string[] = [];
   let cleanedText = text;
@@ -74,6 +78,12 @@ export function parseTtsDirectives(
     if (policy.allowText && overrides.ttsText == null) {
       overrides.ttsText = inner.trim();
     }
+    return "";
+  });
+
+  const bareDirectiveRegex = /\[\[tts\]\]/gi;
+  cleanedText = cleanedText.replace(bareDirectiveRegex, () => {
+    hasDirective = true;
     return "";
   });
 
@@ -107,11 +117,6 @@ export function parseTtsDirectives(
       }
     }
 
-    const orderedProviders = prioritizeProvider(
-      providers,
-      declaredProviderId ?? normalizeLowercaseStringOrEmpty(options?.preferredProviderId),
-    );
-
     for (const token of tokens) {
       const eqIndex = token.indexOf("=");
       if (eqIndex === -1) {
@@ -127,7 +132,11 @@ export function parseTtsDirectives(
         continue;
       }
 
-      for (const provider of orderedProviders) {
+      let handled = false;
+      for (const provider of prioritizeProvider(
+        getProviders(),
+        declaredProviderId ?? normalizeLowercaseStringOrEmpty(options?.preferredProviderId),
+      )) {
         const parsed = provider.parseDirectiveToken?.({
           key,
           value: rawValue,
@@ -138,6 +147,7 @@ export function parseTtsDirectives(
         if (!parsed?.handled) {
           continue;
         }
+        handled = true;
         if (parsed.overrides) {
           overrides.providerOverrides = {
             ...overrides.providerOverrides,
@@ -151,6 +161,10 @@ export function parseTtsDirectives(
           warnings.push(...parsed.warnings);
         }
         break;
+      }
+
+      if (!handled) {
+        continue;
       }
     }
     return "";

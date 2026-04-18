@@ -1,6 +1,6 @@
 import { isMessagingToolDuplicate } from "../../agents/pi-embedded-helpers.js";
 import type { MessagingToolSend } from "../../agents/pi-embedded-messaging.types.js";
-import { getChannelPlugin } from "../../channels/plugins/index.js";
+import { getLoadedChannelPlugin } from "../../channels/plugins/index.js";
 import { normalizeAnyChannelId } from "../../channels/registry.js";
 import { normalizeTargetForProvider } from "../../infra/outbound/target-normalization.js";
 import { normalizeOptionalAccountId } from "../../routing/account-id.js";
@@ -65,6 +65,10 @@ export function filterMessagingToolMediaDuplicates(params: {
   });
 }
 
+const PROVIDER_ALIAS_MAP: Record<string, string> = {
+  lark: "feishu",
+};
+
 function normalizeProviderForComparison(value?: string): string | undefined {
   const trimmed = normalizeOptionalString(value);
   if (!trimmed) {
@@ -75,7 +79,7 @@ function normalizeProviderForComparison(value?: string): string | undefined {
   if (normalizedChannel) {
     return normalizedChannel;
   }
-  return lowered;
+  return PROVIDER_ALIAS_MAP[lowered] ?? lowered;
 }
 
 function normalizeThreadIdForComparison(value?: string): string | undefined {
@@ -106,13 +110,81 @@ function targetsMatchForSuppression(params: {
   targetKey: string;
   targetThreadId?: string;
 }): boolean {
-  const pluginMatch = getChannelPlugin(params.provider)?.outbound?.targetsMatchForReplySuppression;
+  const pluginMatch = getLoadedChannelPlugin(params.provider)?.outbound
+    ?.targetsMatchForReplySuppression;
   if (pluginMatch) {
     return pluginMatch({
       originTarget: params.originTarget,
       targetKey: params.targetKey,
       targetThreadId: normalizeThreadIdForComparison(params.targetThreadId),
     });
+  }
+  if (params.provider === "telegram") {
+    const parseFallbackTelegramTarget = (
+      raw: string,
+    ): { to: string; threadId?: string } | undefined => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return undefined;
+      }
+      let normalized = trimmed;
+      let hasProviderPrefix = false;
+      while (true) {
+        const withProviderRemoved = normalized
+          .replace(/^(telegram|tg):/i, "")
+          .trim()
+          .replace(/^(telegram|tg):/i, "")
+          .trim();
+        if (withProviderRemoved !== normalized) {
+          hasProviderPrefix = true;
+          normalized = withProviderRemoved;
+          continue;
+        }
+        if (hasProviderPrefix && /^group:/i.test(normalized)) {
+          normalized = normalized.replace(/^group:/i, "").trim();
+          continue;
+        }
+        break;
+      }
+
+      const topicMatch = /^(.+?):topic:(\d+)$/i.exec(normalized);
+      if (topicMatch) {
+        return {
+          to: topicMatch[1].trim(),
+          threadId: topicMatch[2],
+        };
+      }
+      const colonMatch = /^(.+):(\d+)$/i.exec(normalized);
+      if (colonMatch) {
+        return {
+          to: colonMatch[1].trim(),
+          threadId: colonMatch[2],
+        };
+      }
+      return { to: normalized.trim() };
+    };
+
+    const parsedOrigin = parseFallbackTelegramTarget(params.originTarget);
+    const parsedTarget = parseFallbackTelegramTarget(params.targetKey);
+    if (!parsedOrigin || !parsedTarget) {
+      return params.targetKey === params.originTarget;
+    }
+    const explicitTargetThreadId = normalizeThreadIdForComparison(params.targetThreadId);
+    const targetThreadId = explicitTargetThreadId ?? parsedTarget.threadId;
+    const originThreadId = parsedOrigin.threadId;
+    if (parsedOrigin.to.trim().toLowerCase() !== parsedTarget.to.trim().toLowerCase()) {
+      return false;
+    }
+    if (originThreadId && targetThreadId != null) {
+      return originThreadId === targetThreadId;
+    }
+    if (originThreadId && targetThreadId == null) {
+      return false;
+    }
+    if (!originThreadId && targetThreadId != null) {
+      return false;
+    }
+    return true;
   }
   return params.targetKey === params.originTarget;
 }
