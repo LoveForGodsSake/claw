@@ -11,6 +11,7 @@ Docs: https://docs.openclaw.ai
 - Agents/openai-completions: always send `stream_options.include_usage` on streaming requests, so local and custom OpenAI-compatible backends report real context usage instead of showing 0%. (#68746) Thanks @kagura-agent.
 - Agents/nested lanes: scope nested agent work per target session so a long-running nested run on one session no longer head-of-line blocks unrelated sessions across the gateway. (#67785) Thanks @stainlu.
 - Agents/status: preserve carried-forward session token totals for providers that omit usage metadata, so `/status` and `openclaw sessions` keep showing the last known context usage instead of dropping back to unknown/0%. (#67695) Thanks @stainlu.
+- Redaction/agent-visible: surface a machine-readable `[OPENCLAW-REDACTED]` marker alongside the existing `contentRedacted: true` structured flag on the `sessions_history` tool response when OpenClaw masks secret-looking values, and add a shared `redactSensitiveTextForAgent` helper so any future agent-visible tool output can append the same marker. The notice explicitly tells agents not to write redacted placeholders back to config files, which mitigates accidental secret clobbering when agents read-modify-write `openclaw.json` or `.env`. (#68425)
 
 ## 2026.4.19-beta.1
 
