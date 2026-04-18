@@ -57,14 +57,12 @@ vendor/
 apps/ios/Clawdbot.xcodeproj/
 apps/ios/Clawdbot.xcodeproj/**
 apps/macos/.build/**
-**/*.bun-build
 apps/ios/*.xcfilelist
 
 # Vendor build artifacts
 vendor/a2ui/renderers/lit/dist/
 src/canvas-host/a2ui/*.bundle.js
 src/canvas-host/a2ui/*.map
-.bundle.hash
 
 # fastlane (iOS)
 apps/ios/fastlane/README.md
@@ -150,3 +148,6 @@ test/fixtures/openclaw-vitest-unit-report.json
 analysis/
 .artifacts/qa-e2e/
 extensions/qa-lab/web/dist/
+# Rust build artifacts (scoped to windows app)
+apps/windows/src-tauri/target/
+apps/windows/src-tauri/binaries/

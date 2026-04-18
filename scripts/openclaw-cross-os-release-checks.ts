@@ -466,7 +466,7 @@ function normalizeRelativePath(value) {
   return value.replace(/\\/gu, "/");
 }
 
-function isPackagedDistPath(relativePath) {
+export function isPackagedDistPath(relativePath) {
   if (!relativePath.startsWith("dist/")) {
     return false;
   }

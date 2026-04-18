@@ -506,7 +506,6 @@ type HeartbeatPreflight = HeartbeatReasonFlags & {
   shouldInspectPendingEvents: boolean;
   skipReason?: HeartbeatSkipReason;
   tasks?: HeartbeatTask[];
-  heartbeatFileContent?: string;
 };
 
 function resolveHeartbeatReasonFlags(reason?: string): HeartbeatReasonFlags {
@@ -524,7 +523,7 @@ async function resolveHeartbeatPreflight(params: {
   heartbeat?: HeartbeatConfig;
   forcedSessionKey?: string;
   reason?: string;
-}): Promise<HeartbeatPreflight> {
+}): Promise<{ preflight: HeartbeatPreflight; heartbeatFileContent?: string }> {
   const reasonFlags = resolveHeartbeatReasonFlags(params.reason);
   const session = resolveHeartbeatSession(
     params.cfg,
@@ -564,7 +563,7 @@ async function resolveHeartbeatPreflight(params: {
     reasonFlags.isCronEventReason ||
     reasonFlags.isWakeReason ||
     hasTaggedCronEvents;
-  const basePreflight = {
+  const preflight = {
     ...reasonFlags,
     session,
     pendingEventEntries,
@@ -574,40 +573,38 @@ async function resolveHeartbeatPreflight(params: {
   } satisfies Omit<HeartbeatPreflight, "skipReason">;
 
   if (shouldBypassFileGates) {
-    return basePreflight;
+    return { preflight };
   }
 
   const workspaceDir = resolveAgentWorkspaceDir(params.cfg, params.agentId);
   const heartbeatFilePath = path.join(workspaceDir, DEFAULT_HEARTBEAT_FILENAME);
-  let heartbeatFileContent: string | undefined;
   try {
-    heartbeatFileContent = await fs.readFile(heartbeatFilePath, "utf-8");
+    const heartbeatFileContent = await fs.readFile(heartbeatFilePath, "utf-8");
     const tasks = parseHeartbeatTasks(heartbeatFileContent);
     if (isHeartbeatContentEffectivelyEmpty(heartbeatFileContent) && tasks.length === 0) {
       return {
-        ...basePreflight,
-        skipReason: "empty-heartbeat-file",
-        tasks: [],
+        preflight: {
+          ...preflight,
+          skipReason: "empty-heartbeat-file",
+          tasks: [],
+        },
         heartbeatFileContent,
       };
     }
-    // Return tasks even if file has other content - backward compatible
     return {
-      ...basePreflight,
-      tasks,
+      preflight: {
+        ...preflight,
+        tasks,
+      },
       heartbeatFileContent,
     };
   } catch (err: unknown) {
     if (hasErrnoCode(err, "ENOENT")) {
-      // Missing HEARTBEAT.md is intentional in some setups (for example, when
-      // heartbeat instructions live outside the file), so keep the run active.
-      // The heartbeat prompt already says "if it exists".
-      return basePreflight;
+      return { preflight };
     }
-    // For other read errors, proceed with heartbeat as before.
   }
 
-  return basePreflight;
+  return { preflight };
 }
 
 type HeartbeatPromptResolution = {
@@ -670,10 +667,13 @@ ${taskList}
 
 After completing all due tasks, reply HEARTBEAT_OK.`;
 
-      // Preserve HEARTBEAT.md directives (non-task content)
+      // Preserve HEARTBEAT.md directives (non-task content).
+      // Two-pass replace: first handles tasks block followed by other YAML keys,
+      // second handles tasks block at end of file (no lookahead match otherwise).
       if (params.heartbeatFileContent) {
         const directives = params.heartbeatFileContent
-          .replace(/^[\s\S]*?^tasks:[\s\S]*?(?=^[^\s]|^$)/m, "")
+          .replace(/^tasks:[\s\S]*?(?=^[^\s])/m, "")
+          .replace(/^tasks:[\s\S]*/m, "")
           .trim();
         if (directives) {
           prompt += `\n\nAdditional context from HEARTBEAT.md:\n${directives}`;
@@ -733,7 +733,7 @@ export async function runHeartbeatOnce(opts: {
   }
 
   // Preflight centralizes trigger classification, event inspection, and HEARTBEAT.md gating.
-  const preflight = await resolveHeartbeatPreflight({
+  const { preflight, heartbeatFileContent } = await resolveHeartbeatPreflight({
     cfg,
     agentId,
     heartbeat,
@@ -820,7 +820,7 @@ export async function runHeartbeatOnce(opts: {
     canRelayToUser,
     workspaceDir,
     startedAt,
-    heartbeatFileContent: preflight.heartbeatFileContent,
+    heartbeatFileContent,
   });
 
   // If no tasks are due, skip heartbeat entirely
