@@ -7,6 +7,7 @@ Docs: https://docs.openclaw.ai
 ### Changes
 
 - macOS/gateway: add `screen.snapshot` support for macOS app nodes, including runtime plumbing, default macOS allowlisting, and docs for monitor preview flows. (#67954) Thanks @BunsDev.
+- Agents/compaction: when a context overflow persists after auto-compaction already ran in the same cycle, log a `[context-overflow-hint]` warn line pointing at `agents.defaults.contextLimits.toolResultMaxChars`; compaction troubleshooting docs updated with the matching symptom. Thanks @MotherSphere.
 
 ### Fixes
 
