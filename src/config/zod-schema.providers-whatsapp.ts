@@ -64,6 +64,7 @@ const WhatsAppSharedSchema = z.object({
   debounceMs: z.number().int().nonnegative().optional().default(0),
   heartbeat: ChannelHeartbeatVisibilitySchema,
   healthMonitor: ChannelHealthMonitorSchema,
+  silentErrorReplies: z.boolean().optional(),
 });
 
 function enforceOpenDmPolicyAllowFromStar(params: {
