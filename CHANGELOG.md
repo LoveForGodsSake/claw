@@ -11,6 +11,7 @@ Docs: https://docs.openclaw.ai
 - Agents/openai-completions: always send `stream_options.include_usage` on streaming requests, so local and custom OpenAI-compatible backends report real context usage instead of showing 0%. (#68746) Thanks @kagura-agent.
 - Agents/nested lanes: scope nested agent work per target session so a long-running nested run on one session no longer head-of-line blocks unrelated sessions across the gateway. (#67785) Thanks @stainlu.
 - Agents/status: preserve carried-forward session token totals for providers that omit usage metadata, so `/status` and `openclaw sessions` keep showing the last known context usage instead of dropping back to unknown/0%. (#67695) Thanks @stainlu.
+- Daemon/systemd classifier: stop misclassifying a missing systemd user D-Bus socket (the `Failed to connect to bus: No such file or directory` path that shows up on WSL2 when user D-Bus is not running) as a missing-systemctl error, so `openclaw gateway start` no longer reports `systemctl not available; systemd user services are required on Linux.` on hosts that actually have systemctl installed, and WSL2 users get an actionable D-Bus unavailable hint pointing at `/etc/wsl.conf` and `wsl --shutdown`. (#68380)
 
 ## 2026.4.19-beta.1
 
@@ -94,7 +95,6 @@ Docs: https://docs.openclaw.ai
 - Google/Antigravity: resolve forward-compatible Gemini 3.1 Pro custom-tools and Flash variants from the bundled Google plugin templates, so `google-antigravity/gemini-3.1-pro-preview-customtools` no longer falls through to an unknown-model error. Fixes #35512.
 - Active Memory: raise the blocking recall timeout ceiling to 120 seconds and reject larger config values during plugin schema validation. Fixes #68410. (#68480) Thanks @Bartok9.
 - Control UI/chat: keep history-backed user image uploads visible after chat reload while filtering blocked or non-image transcript media paths. (#68415) Thanks @mraleko.
-- Daemon/systemd classifier: stop misclassifying a missing systemd user D-Bus socket (the `Failed to connect to bus: No such file or directory` path that shows up on WSL2 when user D-Bus is not running) as a missing-systemctl error, so `openclaw gateway start` no longer reports `systemctl not available; systemd user services are required on Linux.` on hosts that actually have systemctl installed, and WSL2 users get an actionable D-Bus unavailable hint pointing at `/etc/wsl.conf` and `wsl --shutdown`. (#68380)
 
 ## 2026.4.15
 
