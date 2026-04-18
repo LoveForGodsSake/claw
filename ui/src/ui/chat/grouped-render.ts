@@ -575,10 +575,17 @@ function isAvatarUrl(value: string): boolean {
   );
 }
 
-function renderMessageImages(images: ImageBlock[]) {
+function renderMessageImages(images: ImageBlock[], basePath?: string, authToken?: string | null) {
   if (images.length === 0) {
     return nothing;
   }
+
+  const resolveImageUrl = (raw: string): string => {
+    if (isLocalAssistantAttachmentSource(raw)) {
+      return buildAssistantAttachmentUrl(raw, basePath, authToken);
+    }
+    return raw;
+  };
 
   const openImage = (url: string) => {
     openExternalUrlSafe(url, { allowDataImage: true });
@@ -586,16 +593,17 @@ function renderMessageImages(images: ImageBlock[]) {
 
   return html`
     <div class="chat-message-images">
-      ${images.map(
-        (img) => html`
+      ${images.map((img) => {
+        const src = resolveImageUrl(img.url);
+        return html`
           <img
-            src=${img.url}
+            src=${src}
             alt=${img.alt ?? "Attached image"}
             class="chat-message-image"
-            @click=${() => openImage(img.url)}
+            @click=${() => openImage(src)}
           />
-        `,
-      )}
+        `;
+      })}
     </div>
   `;
 }
@@ -1163,7 +1171,11 @@ function renderGroupedMessage(
               ${toolMessageExpanded
                 ? html`
                     <div class="chat-tool-msg-body">
-                      ${renderMessageImages(images)}
+                      ${renderMessageImages(
+                        images,
+                        opts.basePath,
+                        opts.assistantAttachmentAuthToken,
+                      )}
                       ${renderAssistantAttachments(
                         assistantAttachments,
                         opts.localMediaPreviewRoots ?? [],
@@ -1219,7 +1231,7 @@ function renderGroupedMessage(
             </div>
           `
         : html`
-            ${renderMessageImages(images)}
+            ${renderMessageImages(images, opts.basePath, opts.assistantAttachmentAuthToken)}
             ${renderAssistantAttachments(
               assistantAttachments,
               opts.localMediaPreviewRoots ?? [],
