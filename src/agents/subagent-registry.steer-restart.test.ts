@@ -67,6 +67,7 @@ const announceSpy = vi.fn(async (_params: unknown) => true);
 const runSubagentEndedHookMock = vi.fn(async (_event?: unknown, _ctx?: unknown) => {});
 const emitSessionLifecycleEventMock = vi.fn();
 vi.mock("./subagent-announce.js", () => ({
+  buildSubagentSystemPrompt: vi.fn(() => ""),
   captureSubagentCompletionReply: vi.fn(async () => undefined),
   runSubagentAnnounceFlow: announceSpy,
 }));
@@ -458,6 +459,28 @@ describe("subagent registry steer restarts", () => {
     expect(run.frozenResultCapturedAt).toBeUndefined();
     expect(run.cleanupCompletedAt).toBeUndefined();
     expect(run.cleanupHandled).toBe(false);
+  });
+
+  it("clears stale extraSystemPrompt when replacing after steer restart", () => {
+    registerRun({
+      runId: "run-prompt-old",
+      childSessionKey: "agent:main:subagent:prompt",
+      task: "prompt reset",
+    });
+
+    const previous = listMainRuns()[0];
+    expect(previous?.runId).toBe("run-prompt-old");
+    if (previous) {
+      previous.extraSystemPrompt = "stale prompt with attachment suffixes from prior run";
+    }
+
+    const run = replaceRunAfterSteer({
+      previousRunId: "run-prompt-old",
+      nextRunId: "run-prompt-new",
+      fallback: previous,
+    });
+
+    expect(run.extraSystemPrompt).toBeUndefined();
   });
 
   it("preserves cumulative session timing across steer replacement runs", () => {
