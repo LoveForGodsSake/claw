@@ -8,7 +8,6 @@ import { loadConfig } from "../../config/config.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { coerceSecretRef } from "../../config/types.secrets.js";
 import { formatErrorMessage } from "../../infra/errors.js";
-import { withFileLock } from "../../infra/file-lock.js";
 import {
   formatProviderAuthProfileApiKeyWithPlugin,
   refreshProviderOAuthCredentialWithPlugin,
@@ -16,22 +15,14 @@ import {
 import { resolveSecretRefString, type SecretRefResolveCache } from "../../secrets/resolve.js";
 import { normalizeLowercaseStringOrEmpty } from "../../shared/string-coerce.js";
 import { refreshChutesTokens } from "../chutes-oauth.js";
-import { writeCodexCliCredentials } from "../cli-credentials.js";
-import { AUTH_STORE_LOCK_OPTIONS, log } from "./constants.js";
+import { log } from "./constants.js";
 import { resolveTokenExpiryState } from "./credential-state.js";
 import { formatAuthDoctorHint } from "./doctor.js";
-import {
-  areOAuthCredentialsEquivalent,
-  readManagedExternalCliCredential,
-} from "./external-cli-sync.js";
-import { ensureAuthStoreFile, resolveAuthStorePath } from "./paths.js";
+import { readManagedExternalCliCredential } from "./external-cli-sync.js";
+import { createOAuthManager, OAuthManagerRefreshError } from "./oauth-manager.js";
 import { assertNoOAuthSecretRefPolicyViolations } from "./policy.js";
 import { suggestOAuthProfileIdForLegacyDefault } from "./repair.js";
-import {
-  ensureAuthProfileStore,
-  loadAuthProfileStoreForSecretsRuntime,
-  saveAuthProfileStore,
-} from "./store.js";
+import { loadAuthProfileStoreForSecretsRuntime } from "./store.js";
 import type { AuthProfileStore, OAuthCredential } from "./types.js";
 
 function listOAuthProviderIds(): string[] {
@@ -109,65 +100,17 @@ function buildApiKeyProfileResult(params: { apiKey: string; provider: string; em
   };
 }
 
-async function buildOAuthProfileResult(params: {
-  provider: string;
-  credentials: OAuthCredential;
-  email?: string;
-}) {
-  return buildApiKeyProfileResult({
-    apiKey: await buildOAuthApiKey(params.provider, params.credentials),
-    provider: params.provider,
-    email: params.email,
-  });
-}
-
 function extractErrorMessage(error: unknown): string {
   return formatErrorMessage(error);
 }
 
-function isRefreshTokenReusedError(error: unknown): boolean {
+export function isRefreshTokenReusedError(error: unknown): boolean {
   const message = normalizeLowercaseStringOrEmpty(extractErrorMessage(error));
   return (
     message.includes("refresh_token_reused") ||
     message.includes("refresh token has already been used") ||
     message.includes("already been used to generate a new access token")
   );
-}
-
-function hasOAuthCredentialChanged(
-  previous: Pick<OAuthCredential, "access" | "refresh" | "expires">,
-  current: Pick<OAuthCredential, "access" | "refresh" | "expires">,
-): boolean {
-  return (
-    previous.access !== current.access ||
-    previous.refresh !== current.refresh ||
-    previous.expires !== current.expires
-  );
-}
-
-async function loadFreshStoredOAuthCredential(params: {
-  profileId: string;
-  agentDir?: string;
-  provider: string;
-  previous?: Pick<OAuthCredential, "access" | "refresh" | "expires">;
-  requireChange?: boolean;
-}): Promise<OAuthCredential | null> {
-  const reloadedStore = loadAuthProfileStoreForSecretsRuntime(params.agentDir);
-  const reloaded = reloadedStore.profiles[params.profileId];
-  if (reloaded?.type !== "oauth" || reloaded.provider !== params.provider) {
-    return null;
-  }
-  if (!Number.isFinite(reloaded.expires) || Date.now() >= reloaded.expires) {
-    return null;
-  }
-  if (
-    params.requireChange &&
-    params.previous &&
-    !hasOAuthCredentialChanged(params.previous, reloaded)
-  ) {
-    return null;
-  }
-  return reloaded;
 }
 
 type ResolveApiKeyForProfileParams = {
@@ -178,166 +121,177 @@ type ResolveApiKeyForProfileParams = {
 };
 
 type SecretDefaults = NonNullable<OpenClawConfig["secrets"]>["defaults"];
-
-function adoptNewerMainOAuthCredential(params: {
-  store: AuthProfileStore;
-  profileId: string;
-  agentDir?: string;
-  cred: OAuthCredentials & { type: "oauth"; provider: string; email?: string };
-}): (OAuthCredentials & { type: "oauth"; provider: string; email?: string }) | null {
-  if (!params.agentDir) {
-    return null;
-  }
-  try {
-    const mainStore = ensureAuthProfileStore(undefined);
-    const mainCred = mainStore.profiles[params.profileId];
-    if (
-      mainCred?.type === "oauth" &&
-      mainCred.provider === params.cred.provider &&
-      Number.isFinite(mainCred.expires) &&
-      (!Number.isFinite(params.cred.expires) || mainCred.expires > params.cred.expires)
-    ) {
-      params.store.profiles[params.profileId] = { ...mainCred };
-      saveAuthProfileStore(params.store, params.agentDir);
-      log.info("adopted newer OAuth credentials from main agent", {
-        profileId: params.profileId,
-        agentDir: params.agentDir,
-        expires: new Date(mainCred.expires).toISOString(),
-      });
-      return mainCred;
-    }
-  } catch (err) {
-    // Best-effort: don't crash if main agent store is missing or unreadable.
-    log.debug("adoptNewerMainOAuthCredential failed", {
-      profileId: params.profileId,
-      error: formatErrorMessage(err),
-    });
-  }
-  return null;
+export function normalizeAuthIdentityToken(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
-async function refreshOAuthTokenWithLock(params: {
-  profileId: string;
-  agentDir?: string;
-}): Promise<{ apiKey: string; newCredentials: OAuthCredentials } | null> {
-  const authPath = resolveAuthStorePath(params.agentDir);
-  ensureAuthStoreFile(authPath);
+export function normalizeAuthEmailToken(value: string | undefined): string | undefined {
+  return normalizeAuthIdentityToken(value)?.toLowerCase();
+}
 
-  return await withFileLock(authPath, AUTH_STORE_LOCK_OPTIONS, async () => {
-    // Locked refresh must bypass runtime snapshots so we can adopt fresher
-    // on-disk credentials written by another refresh attempt.
-    const store = loadAuthProfileStoreForSecretsRuntime(params.agentDir);
-    const cred = store.profiles[params.profileId];
-    if (!cred || cred.type !== "oauth") {
-      return null;
-    }
+/**
+ * Returns true if `existing` and `incoming` provably belong to the same
+ * account. Used to gate cross-agent credential mirroring.
+ *
+ * The rule is intentionally strict to satisfy the CWE-284 model:
+ *   1. If one side carries identity metadata (accountId or email) and the
+ *      other does not, refuse — we have no evidence they match.
+ *   2. If both sides carry identity, a shared field must match (accountId
+ *      wins over email when both present). If the two sides carry identity
+ *      in non-overlapping fields (one has only accountId, the other only
+ *      email), refuse.
+ *   3. If neither side carries identity, return true: no evidence of
+ *      mismatch and provider equality is checked separately by the caller.
+ *
+ * The previous permissive behaviour (fall back to `true` whenever a strict
+ * comparison could not be made) was unsafe: a sub-agent whose refreshed
+ * credential lacked identity metadata could overwrite a known-account main
+ * credential that had it, allowing cross-account poisoning through the
+ * mirror path.
+ */
+export function isSameOAuthIdentity(
+  existing: Pick<OAuthCredential, "accountId" | "email">,
+  incoming: Pick<OAuthCredential, "accountId" | "email">,
+): boolean {
+  const aAcct = normalizeAuthIdentityToken(existing.accountId);
+  const bAcct = normalizeAuthIdentityToken(incoming.accountId);
+  const aEmail = normalizeAuthEmailToken(existing.email);
+  const bEmail = normalizeAuthEmailToken(incoming.email);
+  const aHasIdentity = aAcct !== undefined || aEmail !== undefined;
+  const bHasIdentity = bAcct !== undefined || bEmail !== undefined;
 
-    if (Date.now() < cred.expires) {
-      return {
-        apiKey: await buildOAuthApiKey(cred.provider, cred),
-        newCredentials: cred,
-      };
-    }
+  // Asymmetric identity evidence — refuse. We cannot prove the two
+  // credentials belong to the same account.
+  if (aHasIdentity !== bHasIdentity) {
+    return false;
+  }
 
-    const externallyManaged = readManagedExternalCliCredential({
-      profileId: params.profileId,
-      credential: cred,
-    });
-    if (externallyManaged) {
-      if (!areOAuthCredentialsEquivalent(cred, externallyManaged)) {
-        store.profiles[params.profileId] = externallyManaged;
-        saveAuthProfileStore(store, params.agentDir);
-      }
-      if (Date.now() < externallyManaged.expires) {
-        return {
-          apiKey: await buildOAuthApiKey(externallyManaged.provider, externallyManaged),
-          newCredentials: externallyManaged,
-        };
-      }
-      if (externallyManaged.managedBy === "codex-cli") {
-        const pluginRefreshed = await refreshProviderOAuthCredentialWithPlugin({
-          provider: externallyManaged.provider,
-          context: externallyManaged,
-        });
-        if (pluginRefreshed) {
-          const refreshedCredentials: OAuthCredential = {
-            ...externallyManaged,
-            ...pluginRefreshed,
-            type: "oauth",
-            managedBy: "codex-cli",
-          };
-          if (!writeCodexCliCredentials(refreshedCredentials)) {
-            log.warn("failed to persist refreshed codex credentials back to Codex storage", {
-              profileId: params.profileId,
-            });
-          }
-          store.profiles[params.profileId] = refreshedCredentials;
-          saveAuthProfileStore(store, params.agentDir);
-          return {
-            apiKey: await buildOAuthApiKey(refreshedCredentials.provider, refreshedCredentials),
-            newCredentials: refreshedCredentials,
-          };
-        }
-      }
-      throw new Error(
-        `${externallyManaged.managedBy} credential is expired; refresh it in the external CLI and retry.`,
-      );
+  // Both sides carry identity — require a positive match on a shared field.
+  if (aHasIdentity) {
+    if (aAcct !== undefined && bAcct !== undefined) {
+      return aAcct === bAcct;
     }
-    if (cred.managedBy) {
-      throw new Error(
-        `${cred.managedBy} credential is unavailable; re-authenticate in the external CLI and retry.`,
-      );
+    if (aEmail !== undefined && bEmail !== undefined) {
+      return aEmail === bEmail;
     }
+    // Identity metadata is present on both sides but in non-overlapping
+    // fields (one has accountId, the other has only email, or vice versa).
+    // No shared field to compare — refuse rather than guess.
+    return false;
+  }
 
-    const pluginRefreshed = await refreshProviderOAuthCredentialWithPlugin({
-      provider: cred.provider,
-      context: cred,
-    });
-    if (pluginRefreshed) {
-      const refreshedCredentials: OAuthCredential = {
-        ...cred,
-        ...pluginRefreshed,
-        type: "oauth",
-      };
-      store.profiles[params.profileId] = refreshedCredentials;
-      saveAuthProfileStore(store, params.agentDir);
-      return {
-        apiKey: await buildOAuthApiKey(cred.provider, refreshedCredentials),
-        newCredentials: refreshedCredentials,
-      };
-    }
+  // Neither side carries identity metadata — provider equality is checked
+  // separately by the caller; no evidence of mismatch here.
+  return true;
+}
 
-    const oauthCreds: Record<string, OAuthCredentials> = { [cred.provider]: cred };
-    const result =
-      cred.provider === "chutes"
-        ? await (async () => {
-            const newCredentials = await refreshChutesTokens({
-              credential: cred,
-            });
-            return { apiKey: newCredentials.access, newCredentials };
-          })()
-        : await (async () => {
-            const oauthProvider = resolveOAuthProvider(cred.provider);
-            if (!oauthProvider) {
-              return null;
-            }
-            if (typeof getOAuthApiKey !== "function") {
-              return null;
-            }
-            return await getOAuthApiKey(oauthProvider, oauthCreds);
-          })();
-    if (!result) {
-      return null;
-    }
-    store.profiles[params.profileId] = {
-      ...cred,
-      ...result.newCredentials,
-      type: "oauth",
-    };
-    saveAuthProfileStore(store, params.agentDir);
+/**
+ * Identity gate used for both directions of credential copy:
+ *   - mirror (sub-agent refresh -> main agent store)
+ *   - adopt (main agent store -> sub-agent store)
+ *
+ * Rule: allow the copy iff
+ *   1. no positive identity mismatch — if both sides expose the same
+ *      identity field (accountId or email), the values must match, AND
+ *   2. the incoming credential carries at least as much identity
+ *      evidence as the existing one — if existing has accountId/email,
+ *      incoming must carry the same field, AND
+ *   3. when both sides carry identity but in non-overlapping fields
+ *      (existing has only accountId, incoming has only email, or vice
+ *      versa) we cannot positively prove the same account and the copy
+ *      is refused.
+ *
+ * Accepts:
+ *   - matching accountId (positive match on strongest field)
+ *   - matching email when accountId is absent on both sides
+ *   - neither side carries identity (no evidence of mismatch)
+ *   - existing has no identity, incoming has identity (UPGRADE: adds
+ *     the marker without dropping anything)
+ *
+ * Refuses:
+ *   - mismatching accountId or email on a shared field (CWE-284 core)
+ *   - incoming drops an identity field present on existing (regression
+ *     that would later let a wrong-account peer pass this gate)
+ *   - non-overlapping fields (no comparable positive match)
+ *
+ * Design note: this is a single unified rule for both copy directions.
+ * The rule is deliberately one-sided because "existing" is whatever is
+ * about to be overwritten and "incoming" is the new data — the
+ * constraint is the same regardless of whether existing is main or sub.
+ */
+export function isSafeToCopyOAuthIdentity(
+  existing: Pick<OAuthCredential, "accountId" | "email">,
+  incoming: Pick<OAuthCredential, "accountId" | "email">,
+): boolean {
+  const aAcct = normalizeAuthIdentityToken(existing.accountId);
+  const bAcct = normalizeAuthIdentityToken(incoming.accountId);
+  const aEmail = normalizeAuthEmailToken(existing.email);
+  const bEmail = normalizeAuthEmailToken(incoming.email);
 
-    return result;
+  // (1) Positive match on a shared field, if one exists.
+  if (aAcct !== undefined && bAcct !== undefined) {
+    return aAcct === bAcct;
+  }
+  if (aEmail !== undefined && bEmail !== undefined) {
+    return aEmail === bEmail;
+  }
+
+  // No shared comparable field beyond this point.
+  const aHasIdentity = aAcct !== undefined || aEmail !== undefined;
+
+  // (2) Refuse if existing has any identity evidence that incoming lacks.
+  //     That covers both the "drop" case (incoming has nothing) and the
+  //     "non-overlapping fields" case (existing has accountId only,
+  //     incoming has email only, or vice versa).
+  if (aHasIdentity) {
+    return false;
+  }
+
+  // (3) Existing has no identity. Either incoming has none either
+  //     (allowed: no evidence of mismatch) or incoming adds identity
+  //     (allowed: pure upgrade, no loss).
+  return true;
+}
+
+async function refreshOAuthCredential(
+  credential: OAuthCredential,
+): Promise<OAuthCredentials | null> {
+  const pluginRefreshed = await refreshProviderOAuthCredentialWithPlugin({
+    provider: credential.provider,
+    context: credential,
   });
+  if (pluginRefreshed) {
+    return pluginRefreshed;
+  }
+
+  if (credential.provider === "chutes") {
+    return await refreshChutesTokens({ credential });
+  }
+
+  const oauthProvider = resolveOAuthProvider(credential.provider);
+  if (!oauthProvider || typeof getOAuthApiKey !== "function") {
+    return null;
+  }
+  const result = await getOAuthApiKey(oauthProvider, {
+    [credential.provider]: credential,
+  });
+  return result?.newCredentials ?? null;
+}
+
+const oauthManager = createOAuthManager({
+  buildApiKey: buildOAuthApiKey,
+  refreshCredential: refreshOAuthCredential,
+  readBootstrapCredential: ({ profileId, credential }) =>
+    readManagedExternalCliCredential({
+      profileId,
+      credential,
+    }),
+  isRefreshTokenReusedError,
+});
+
+export function resetOAuthRefreshQueuesForTest(): void {
+  oauthManager.resetRefreshQueuesForTest();
 }
 
 async function tryResolveOAuthProfile(
@@ -359,25 +313,19 @@ async function tryResolveOAuthProfile(
     return null;
   }
 
-  if (Date.now() < cred.expires) {
-    return await buildOAuthProfileResult({
-      provider: cred.provider,
-      credentials: cred,
-      email: cred.email,
-    });
-  }
-
-  const refreshed = await refreshOAuthTokenWithLock({
+  const resolved = await oauthManager.resolveOAuthAccess({
+    store,
     profileId,
+    credential: cred,
     agentDir: params.agentDir,
   });
-  if (!refreshed) {
+  if (!resolved) {
     return null;
   }
   return buildApiKeyProfileResult({
-    apiKey: refreshed.apiKey,
-    provider: cred.provider,
-    email: cred.email,
+    apiKey: resolved.apiKey,
+    provider: resolved.credential.provider,
+    email: resolved.credential.email ?? cred.email,
   });
 }
 
@@ -502,77 +450,32 @@ export async function resolveApiKeyForProfile(
     return buildApiKeyProfileResult({ apiKey: token, provider: cred.provider, email: cred.email });
   }
 
-  const oauthCred =
-    adoptNewerMainOAuthCredential({
-      store,
-      profileId,
-      agentDir: params.agentDir,
-      cred,
-    }) ?? cred;
-
-  if (Date.now() < oauthCred.expires) {
-    return await buildOAuthProfileResult({
-      provider: oauthCred.provider,
-      credentials: oauthCred,
-      email: oauthCred.email,
-    });
-  }
-
   try {
-    const result = await refreshOAuthTokenWithLock({
-      profileId,
+    const resolved = await oauthManager.resolveOAuthAccess({
+      store,
       agentDir: params.agentDir,
+      profileId,
+      credential: cred,
     });
-    if (!result) {
+    if (!resolved) {
       return null;
     }
     return buildApiKeyProfileResult({
-      apiKey: result.apiKey,
-      provider: cred.provider,
-      email: cred.email,
+      apiKey: resolved.apiKey,
+      provider: resolved.credential.provider,
+      email: resolved.credential.email ?? cred.email,
     });
   } catch (error) {
-    const refreshedStore = loadAuthProfileStoreForSecretsRuntime(params.agentDir);
-    const refreshed = refreshedStore.profiles[profileId];
-    if (refreshed?.type === "oauth" && Date.now() < refreshed.expires) {
-      return await buildOAuthProfileResult({
-        provider: refreshed.provider,
-        credentials: refreshed,
-        email: refreshed.email ?? cred.email,
-      });
-    }
-    if (
-      isRefreshTokenReusedError(error) &&
-      refreshed?.type === "oauth" &&
-      refreshed.provider === cred.provider &&
-      hasOAuthCredentialChanged(cred, refreshed)
-    ) {
-      const recovered = await loadFreshStoredOAuthCredential({
-        profileId,
-        agentDir: params.agentDir,
-        provider: cred.provider,
-        previous: cred,
-        requireChange: true,
-      });
-      if (recovered) {
-        return await buildOAuthProfileResult({
-          provider: recovered.provider,
-          credentials: recovered,
-          email: recovered.email ?? cred.email,
-        });
-      }
-      const retried = await refreshOAuthTokenWithLock({
-        profileId,
-        agentDir: params.agentDir,
-      });
-      if (retried) {
-        return buildApiKeyProfileResult({
-          apiKey: retried.apiKey,
-          provider: cred.provider,
-          email: cred.email,
-        });
-      }
-    }
+    const refreshedStore =
+      error instanceof OAuthManagerRefreshError
+        ? error.getRefreshedStore()
+        : loadAuthProfileStoreForSecretsRuntime(params.agentDir);
+    const surfacedCause =
+      error instanceof OAuthManagerRefreshError && error.cause ? error.cause : error;
+    const surfacedMessageError =
+      error instanceof OAuthManagerRefreshError && error.code === "refresh_contention"
+        ? error
+        : surfacedCause;
     const fallbackProfileId = suggestOAuthProfileIdForLegacyDefault({
       cfg,
       store: refreshedStore,
@@ -595,32 +498,7 @@ export async function resolveApiKeyForProfile(
       }
     }
 
-    // Fallback: if this is a secondary agent, try using the main agent's credentials
-    if (params.agentDir) {
-      try {
-        const mainStore = ensureAuthProfileStore(undefined); // main agent (no agentDir)
-        const mainCred = mainStore.profiles[profileId];
-        if (mainCred?.type === "oauth" && Date.now() < mainCred.expires) {
-          // Main agent has fresh credentials - copy them to this agent and use them
-          refreshedStore.profiles[profileId] = { ...mainCred };
-          saveAuthProfileStore(refreshedStore, params.agentDir);
-          log.info("inherited fresh OAuth credentials from main agent", {
-            profileId,
-            agentDir: params.agentDir,
-            expires: new Date(mainCred.expires).toISOString(),
-          });
-          return await buildOAuthProfileResult({
-            provider: mainCred.provider,
-            credentials: mainCred,
-            email: mainCred.email,
-          });
-        }
-      } catch {
-        // keep original error if main agent fallback also fails
-      }
-    }
-
-    const message = extractErrorMessage(error);
+    const message = extractErrorMessage(surfacedMessageError);
     const hint = await formatAuthDoctorHint({
       cfg,
       store: refreshedStore,
