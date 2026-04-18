@@ -480,6 +480,38 @@ function createAbortPromiseWithListener(
     },
   };
 }
+
+async function runAbortablePlaywrightAction<T>(opts: {
+  cdpUrl: string;
+  targetId?: string;
+  signal?: AbortSignal;
+  disconnectReason: string;
+  action: () => Promise<T>;
+}): Promise<T> {
+  if (opts.signal?.aborted) {
+    void forceDisconnectPlaywrightForTarget({
+      cdpUrl: opts.cdpUrl,
+      targetId: opts.targetId,
+      reason: opts.disconnectReason,
+    }).catch(() => {});
+    throw opts.signal.reason ?? new Error("aborted");
+  }
+
+  const { abortPromise, cleanup } = createAbortPromiseWithListener(opts.signal, () => {
+    void forceDisconnectPlaywrightForTarget({
+      cdpUrl: opts.cdpUrl,
+      targetId: opts.targetId,
+      reason: opts.disconnectReason,
+    }).catch(() => {});
+  });
+  const actionPromise = opts.action();
+  try {
+    return await awaitActionWithAbort(actionPromise, abortPromise);
+  } finally {
+    cleanup();
+  }
+}
+
 export async function highlightViaPlaywright(opts: {
   cdpUrl: string;
   targetId?: string;
@@ -505,50 +537,59 @@ export async function clickViaPlaywright(opts: {
   delayMs?: number;
   timeoutMs?: number;
   ssrfPolicy?: SsrFPolicy;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const resolved = requireRefOrSelector(opts.ref, opts.selector);
-  const page = await getRestoredPageForTarget(opts);
-  const label = resolved.ref ?? resolved.selector!;
-  const locator = resolved.ref
-    ? refLocator(page, requireRef(resolved.ref))
-    : page.locator(resolved.selector!);
-  const timeout = resolveInteractionTimeoutMs(opts.timeoutMs);
-  const previousUrl = page.url();
-  try {
-    await assertInteractionNavigationCompletedSafely({
-      action: async () => {
-        const delayMs = resolveBoundedDelayMs(
-          opts.delayMs,
-          "click delayMs",
-          ACT_MAX_CLICK_DELAY_MS,
-        );
-        if (delayMs > 0) {
-          await locator.hover({ timeout });
-          await new Promise((resolve) => setTimeout(resolve, delayMs));
-        }
-        if (opts.doubleClick) {
-          await locator.dblclick({
-            timeout,
-            button: opts.button,
-            modifiers: opts.modifiers,
-          });
-          return;
-        }
-        await locator.click({
-          timeout,
-          button: opts.button,
-          modifiers: opts.modifiers,
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser click",
+    action: async () => {
+      const resolved = requireRefOrSelector(opts.ref, opts.selector);
+      const page = await getRestoredPageForTarget(opts);
+      const label = resolved.ref ?? resolved.selector!;
+      const locator = resolved.ref
+        ? refLocator(page, requireRef(resolved.ref))
+        : page.locator(resolved.selector!);
+      const timeout = resolveInteractionTimeoutMs(opts.timeoutMs);
+      const previousUrl = page.url();
+      try {
+        await assertInteractionNavigationCompletedSafely({
+          action: async () => {
+            const delayMs = resolveBoundedDelayMs(
+              opts.delayMs,
+              "click delayMs",
+              ACT_MAX_CLICK_DELAY_MS,
+            );
+            if (delayMs > 0) {
+              await locator.hover({ timeout });
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+            }
+            if (opts.doubleClick) {
+              await locator.dblclick({
+                timeout,
+                button: opts.button,
+                modifiers: opts.modifiers,
+              });
+              return;
+            }
+            await locator.click({
+              timeout,
+              button: opts.button,
+              modifiers: opts.modifiers,
+            });
+          },
+          cdpUrl: opts.cdpUrl,
+          page,
+          previousUrl,
+          ssrfPolicy: opts.ssrfPolicy,
+          targetId: opts.targetId,
         });
-      },
-      cdpUrl: opts.cdpUrl,
-      page,
-      previousUrl,
-      ssrfPolicy: opts.ssrfPolicy,
-      targetId: opts.targetId,
-    });
-  } catch (err) {
-    throw toAIFriendlyError(err, label);
-  }
+      } catch (err) {
+        throw toAIFriendlyError(err, label);
+      }
+    },
+  });
 }
 
 export async function hoverViaPlaywright(opts: {
@@ -557,20 +598,29 @@ export async function hoverViaPlaywright(opts: {
   ref?: string;
   selector?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const resolved = requireRefOrSelector(opts.ref, opts.selector);
-  const page = await getRestoredPageForTarget(opts);
-  const label = resolved.ref ?? resolved.selector!;
-  const locator = resolved.ref
-    ? refLocator(page, requireRef(resolved.ref))
-    : page.locator(resolved.selector!);
-  try {
-    await locator.hover({
-      timeout: resolveInteractionTimeoutMs(opts.timeoutMs),
-    });
-  } catch (err) {
-    throw toAIFriendlyError(err, label);
-  }
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser hover",
+    action: async () => {
+      const resolved = requireRefOrSelector(opts.ref, opts.selector);
+      const page = await getRestoredPageForTarget(opts);
+      const label = resolved.ref ?? resolved.selector!;
+      const locator = resolved.ref
+        ? refLocator(page, requireRef(resolved.ref))
+        : page.locator(resolved.selector!);
+      try {
+        await locator.hover({
+          timeout: resolveInteractionTimeoutMs(opts.timeoutMs),
+        });
+      } catch (err) {
+        throw toAIFriendlyError(err, label);
+      }
+    },
+  });
 }
 
 export async function dragViaPlaywright(opts: {
@@ -581,25 +631,34 @@ export async function dragViaPlaywright(opts: {
   endRef?: string;
   endSelector?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const resolvedStart = requireRefOrSelector(opts.startRef, opts.startSelector);
-  const resolvedEnd = requireRefOrSelector(opts.endRef, opts.endSelector);
-  const page = await getRestoredPageForTarget(opts);
-  const startLocator = resolvedStart.ref
-    ? refLocator(page, requireRef(resolvedStart.ref))
-    : page.locator(resolvedStart.selector!);
-  const endLocator = resolvedEnd.ref
-    ? refLocator(page, requireRef(resolvedEnd.ref))
-    : page.locator(resolvedEnd.selector!);
-  const startLabel = resolvedStart.ref ?? resolvedStart.selector!;
-  const endLabel = resolvedEnd.ref ?? resolvedEnd.selector!;
-  try {
-    await startLocator.dragTo(endLocator, {
-      timeout: resolveInteractionTimeoutMs(opts.timeoutMs),
-    });
-  } catch (err) {
-    throw toAIFriendlyError(err, `${startLabel} -> ${endLabel}`);
-  }
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser drag",
+    action: async () => {
+      const resolvedStart = requireRefOrSelector(opts.startRef, opts.startSelector);
+      const resolvedEnd = requireRefOrSelector(opts.endRef, opts.endSelector);
+      const page = await getRestoredPageForTarget(opts);
+      const startLocator = resolvedStart.ref
+        ? refLocator(page, requireRef(resolvedStart.ref))
+        : page.locator(resolvedStart.selector!);
+      const endLocator = resolvedEnd.ref
+        ? refLocator(page, requireRef(resolvedEnd.ref))
+        : page.locator(resolvedEnd.selector!);
+      const startLabel = resolvedStart.ref ?? resolvedStart.selector!;
+      const endLabel = resolvedEnd.ref ?? resolvedEnd.selector!;
+      try {
+        await startLocator.dragTo(endLocator, {
+          timeout: resolveInteractionTimeoutMs(opts.timeoutMs),
+        });
+      } catch (err) {
+        throw toAIFriendlyError(err, `${startLabel} -> ${endLabel}`);
+      }
+    },
+  });
 }
 
 export async function selectOptionViaPlaywright(opts: {
@@ -609,23 +668,32 @@ export async function selectOptionViaPlaywright(opts: {
   selector?: string;
   values: string[];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const resolved = requireRefOrSelector(opts.ref, opts.selector);
-  if (!opts.values?.length) {
-    throw new Error("values are required");
-  }
-  const page = await getRestoredPageForTarget(opts);
-  const label = resolved.ref ?? resolved.selector!;
-  const locator = resolved.ref
-    ? refLocator(page, requireRef(resolved.ref))
-    : page.locator(resolved.selector!);
-  try {
-    await locator.selectOption(opts.values, {
-      timeout: resolveInteractionTimeoutMs(opts.timeoutMs),
-    });
-  } catch (err) {
-    throw toAIFriendlyError(err, label);
-  }
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser select",
+    action: async () => {
+      const resolved = requireRefOrSelector(opts.ref, opts.selector);
+      if (!opts.values?.length) {
+        throw new Error("values are required");
+      }
+      const page = await getRestoredPageForTarget(opts);
+      const label = resolved.ref ?? resolved.selector!;
+      const locator = resolved.ref
+        ? refLocator(page, requireRef(resolved.ref))
+        : page.locator(resolved.selector!);
+      try {
+        await locator.selectOption(opts.values, {
+          timeout: resolveInteractionTimeoutMs(opts.timeoutMs),
+        });
+      } catch (err) {
+        throw toAIFriendlyError(err, label);
+      }
+    },
+  });
 }
 
 export async function pressKeyViaPlaywright(opts: {
@@ -634,25 +702,34 @@ export async function pressKeyViaPlaywright(opts: {
   key: string;
   delayMs?: number;
   ssrfPolicy?: SsrFPolicy;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const key = normalizeOptionalString(opts.key) ?? "";
-  if (!key) {
-    throw new Error("key is required");
-  }
-  const page = await getPageForTargetId(opts);
-  ensurePageState(page);
-  const previousUrl = page.url();
-  await assertInteractionNavigationCompletedSafely({
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser press",
     action: async () => {
-      await page.keyboard.press(key, {
-        delay: Math.max(0, Math.floor(opts.delayMs ?? 0)),
+      const key = normalizeOptionalString(opts.key) ?? "";
+      if (!key) {
+        throw new Error("key is required");
+      }
+      const page = await getPageForTargetId(opts);
+      ensurePageState(page);
+      const previousUrl = page.url();
+      await assertInteractionNavigationCompletedSafely({
+        action: async () => {
+          await page.keyboard.press(key, {
+            delay: Math.max(0, Math.floor(opts.delayMs ?? 0)),
+          });
+        },
+        cdpUrl: opts.cdpUrl,
+        page,
+        previousUrl,
+        ssrfPolicy: opts.ssrfPolicy,
+        targetId: opts.targetId,
       });
     },
-    cdpUrl: opts.cdpUrl,
-    page,
-    previousUrl,
-    ssrfPolicy: opts.ssrfPolicy,
-    targetId: opts.targetId,
   });
 }
 
@@ -666,38 +743,47 @@ export async function typeViaPlaywright(opts: {
   slowly?: boolean;
   timeoutMs?: number;
   ssrfPolicy?: SsrFPolicy;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const resolved = requireRefOrSelector(opts.ref, opts.selector);
-  const text = opts.text ?? "";
-  const page = await getRestoredPageForTarget(opts);
-  const label = resolved.ref ?? resolved.selector!;
-  const locator = resolved.ref
-    ? refLocator(page, requireRef(resolved.ref))
-    : page.locator(resolved.selector!);
-  const timeout = resolveInteractionTimeoutMs(opts.timeoutMs);
-  try {
-    if (opts.slowly) {
-      await locator.click({ timeout });
-      await locator.type(text, { timeout, delay: 75 });
-    } else {
-      await locator.fill(text, { timeout });
-    }
-    if (opts.submit) {
-      const previousUrl = page.url();
-      await assertInteractionNavigationCompletedSafely({
-        action: async () => {
-          await locator.press("Enter", { timeout });
-        },
-        cdpUrl: opts.cdpUrl,
-        page,
-        previousUrl,
-        ssrfPolicy: opts.ssrfPolicy,
-        targetId: opts.targetId,
-      });
-    }
-  } catch (err) {
-    throw toAIFriendlyError(err, label);
-  }
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser type",
+    action: async () => {
+      const resolved = requireRefOrSelector(opts.ref, opts.selector);
+      const text = opts.text ?? "";
+      const page = await getRestoredPageForTarget(opts);
+      const label = resolved.ref ?? resolved.selector!;
+      const locator = resolved.ref
+        ? refLocator(page, requireRef(resolved.ref))
+        : page.locator(resolved.selector!);
+      const timeout = resolveInteractionTimeoutMs(opts.timeoutMs);
+      try {
+        if (opts.slowly) {
+          await locator.click({ timeout });
+          await locator.type(text, { timeout, delay: 75 });
+        } else {
+          await locator.fill(text, { timeout });
+        }
+        if (opts.submit) {
+          const previousUrl = page.url();
+          await assertInteractionNavigationCompletedSafely({
+            action: async () => {
+              await locator.press("Enter", { timeout });
+            },
+            cdpUrl: opts.cdpUrl,
+            page,
+            previousUrl,
+            ssrfPolicy: opts.ssrfPolicy,
+            targetId: opts.targetId,
+          });
+        }
+      } catch (err) {
+        throw toAIFriendlyError(err, label);
+      }
+    },
+  });
 }
 
 export async function fillFormViaPlaywright(opts: {
@@ -705,39 +791,48 @@ export async function fillFormViaPlaywright(opts: {
   targetId?: string;
   fields: BrowserFormField[];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const page = await getRestoredPageForTarget(opts);
-  const timeout = resolveInteractionTimeoutMs(opts.timeoutMs);
-  for (const field of opts.fields) {
-    const ref = field.ref.trim();
-    const type = (field.type || DEFAULT_FILL_FIELD_TYPE).trim() || DEFAULT_FILL_FIELD_TYPE;
-    const rawValue = field.value;
-    const value =
-      typeof rawValue === "string"
-        ? rawValue
-        : typeof rawValue === "number" || typeof rawValue === "boolean"
-          ? String(rawValue)
-          : "";
-    if (!ref) {
-      continue;
-    }
-    const locator = refLocator(page, ref);
-    if (type === "checkbox" || type === "radio") {
-      const checked =
-        rawValue === true || rawValue === 1 || rawValue === "1" || rawValue === "true";
-      try {
-        await locator.setChecked(checked, { timeout });
-      } catch (err) {
-        throw toAIFriendlyError(err, ref);
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser fill",
+    action: async () => {
+      const page = await getRestoredPageForTarget(opts);
+      const timeout = resolveInteractionTimeoutMs(opts.timeoutMs);
+      for (const field of opts.fields) {
+        const ref = field.ref.trim();
+        const type = (field.type || DEFAULT_FILL_FIELD_TYPE).trim() || DEFAULT_FILL_FIELD_TYPE;
+        const rawValue = field.value;
+        const value =
+          typeof rawValue === "string"
+            ? rawValue
+            : typeof rawValue === "number" || typeof rawValue === "boolean"
+              ? String(rawValue)
+              : "";
+        if (!ref) {
+          continue;
+        }
+        const locator = refLocator(page, ref);
+        if (type === "checkbox" || type === "radio") {
+          const checked =
+            rawValue === true || rawValue === 1 || rawValue === "1" || rawValue === "true";
+          try {
+            await locator.setChecked(checked, { timeout });
+          } catch (err) {
+            throw toAIFriendlyError(err, ref);
+          }
+          continue;
+        }
+        try {
+          await locator.fill(value, { timeout });
+        } catch (err) {
+          throw toAIFriendlyError(err, ref);
+        }
       }
-      continue;
-    }
-    try {
-      await locator.fill(value, { timeout });
-    } catch (err) {
-      throw toAIFriendlyError(err, ref);
-    }
-  }
+    },
+  });
 }
 
 export async function evaluateViaPlaywright(opts: {
@@ -870,20 +965,29 @@ export async function scrollIntoViewViaPlaywright(opts: {
   ref?: string;
   selector?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const resolved = requireRefOrSelector(opts.ref, opts.selector);
-  const page = await getRestoredPageForTarget(opts);
-  const timeout = normalizeTimeoutMs(opts.timeoutMs, 20_000);
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser scroll",
+    action: async () => {
+      const resolved = requireRefOrSelector(opts.ref, opts.selector);
+      const page = await getRestoredPageForTarget(opts);
+      const timeout = normalizeTimeoutMs(opts.timeoutMs, 20_000);
 
-  const label = resolved.ref ?? resolved.selector!;
-  const locator = resolved.ref
-    ? refLocator(page, requireRef(resolved.ref))
-    : page.locator(resolved.selector!);
-  try {
-    await locator.scrollIntoViewIfNeeded({ timeout });
-  } catch (err) {
-    throw toAIFriendlyError(err, label);
-  }
+      const label = resolved.ref ?? resolved.selector!;
+      const locator = resolved.ref
+        ? refLocator(page, requireRef(resolved.ref))
+        : page.locator(resolved.selector!);
+      try {
+        await locator.scrollIntoViewIfNeeded({ timeout });
+      } catch (err) {
+        throw toAIFriendlyError(err, label);
+      }
+    },
+  });
 }
 
 export async function waitForViaPlaywright(opts: {
@@ -963,33 +1067,42 @@ export async function takeScreenshotViaPlaywright(opts: {
   ref?: string;
   element?: string;
   fullPage?: boolean;
+  signal?: AbortSignal;
   type?: "png" | "jpeg";
 }): Promise<{ buffer: Buffer }> {
-  const page = await getPageForTargetId(opts);
-  ensurePageState(page);
-  restoreRoleRefsForTarget({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, page });
-  const type = opts.type ?? "png";
-  if (opts.ref) {
-    if (opts.fullPage) {
-      throw new Error("fullPage is not supported for element screenshots");
-    }
-    const locator = refLocator(page, opts.ref);
-    const buffer = await locator.screenshot({ type });
-    return { buffer };
-  }
-  if (opts.element) {
-    if (opts.fullPage) {
-      throw new Error("fullPage is not supported for element screenshots");
-    }
-    const locator = page.locator(opts.element).first();
-    const buffer = await locator.screenshot({ type });
-    return { buffer };
-  }
-  const buffer = await page.screenshot({
-    type,
-    fullPage: Boolean(opts.fullPage),
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser screenshot",
+    action: async () => {
+      const page = await getPageForTargetId(opts);
+      ensurePageState(page);
+      restoreRoleRefsForTarget({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, page });
+      const type = opts.type ?? "png";
+      if (opts.ref) {
+        if (opts.fullPage) {
+          throw new Error("fullPage is not supported for element screenshots");
+        }
+        const locator = refLocator(page, opts.ref);
+        const buffer = await locator.screenshot({ type });
+        return { buffer };
+      }
+      if (opts.element) {
+        if (opts.fullPage) {
+          throw new Error("fullPage is not supported for element screenshots");
+        }
+        const locator = page.locator(opts.element).first();
+        const buffer = await locator.screenshot({ type });
+        return { buffer };
+      }
+      const buffer = await page.screenshot({
+        type,
+        fullPage: Boolean(opts.fullPage),
+      });
+      return { buffer };
+    },
   });
-  return { buffer };
 }
 
 export async function screenshotWithLabelsViaPlaywright(opts: {
@@ -997,126 +1110,135 @@ export async function screenshotWithLabelsViaPlaywright(opts: {
   targetId?: string;
   refs: Record<string, { role: string; name?: string; nth?: number }>;
   maxLabels?: number;
+  signal?: AbortSignal;
   type?: "png" | "jpeg";
 }): Promise<{ buffer: Buffer; labels: number; skipped: number }> {
-  const page = await getPageForTargetId(opts);
-  ensurePageState(page);
-  restoreRoleRefsForTarget({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, page });
-  const type = opts.type ?? "png";
-  const maxLabels =
-    typeof opts.maxLabels === "number" && Number.isFinite(opts.maxLabels)
-      ? Math.max(1, Math.floor(opts.maxLabels))
-      : 150;
+  return await runAbortablePlaywrightAction({
+    cdpUrl: opts.cdpUrl,
+    targetId: opts.targetId,
+    signal: opts.signal,
+    disconnectReason: "abort browser labeled screenshot",
+    action: async () => {
+      const page = await getPageForTargetId(opts);
+      ensurePageState(page);
+      restoreRoleRefsForTarget({ cdpUrl: opts.cdpUrl, targetId: opts.targetId, page });
+      const type = opts.type ?? "png";
+      const maxLabels =
+        typeof opts.maxLabels === "number" && Number.isFinite(opts.maxLabels)
+          ? Math.max(1, Math.floor(opts.maxLabels))
+          : 150;
 
-  const viewport = await page.evaluate(() => ({
-    scrollX: window.scrollX || 0,
-    scrollY: window.scrollY || 0,
-    width: window.innerWidth || 0,
-    height: window.innerHeight || 0,
-  }));
+      const viewport = await page.evaluate(() => ({
+        scrollX: window.scrollX || 0,
+        scrollY: window.scrollY || 0,
+        width: window.innerWidth || 0,
+        height: window.innerHeight || 0,
+      }));
 
-  const refs = Object.keys(opts.refs ?? {});
-  const boxes: Array<{ ref: string; x: number; y: number; w: number; h: number }> = [];
-  let skipped = 0;
+      const refs = Object.keys(opts.refs ?? {});
+      const boxes: Array<{ ref: string; x: number; y: number; w: number; h: number }> = [];
+      let skipped = 0;
 
-  for (const ref of refs) {
-    if (boxes.length >= maxLabels) {
-      skipped += 1;
-      continue;
-    }
-    try {
-      const box = await refLocator(page, ref).boundingBox();
-      if (!box) {
-        skipped += 1;
-        continue;
+      for (const ref of refs) {
+        if (boxes.length >= maxLabels) {
+          skipped += 1;
+          continue;
+        }
+        try {
+          const box = await refLocator(page, ref).boundingBox();
+          if (!box) {
+            skipped += 1;
+            continue;
+          }
+          const x0 = box.x;
+          const y0 = box.y;
+          const x1 = box.x + box.width;
+          const y1 = box.y + box.height;
+          const vx0 = viewport.scrollX;
+          const vy0 = viewport.scrollY;
+          const vx1 = viewport.scrollX + viewport.width;
+          const vy1 = viewport.scrollY + viewport.height;
+          if (x1 < vx0 || x0 > vx1 || y1 < vy0 || y0 > vy1) {
+            skipped += 1;
+            continue;
+          }
+          boxes.push({
+            ref,
+            x: x0 - viewport.scrollX,
+            y: y0 - viewport.scrollY,
+            w: Math.max(1, box.width),
+            h: Math.max(1, box.height),
+          });
+        } catch {
+          skipped += 1;
+        }
       }
-      const x0 = box.x;
-      const y0 = box.y;
-      const x1 = box.x + box.width;
-      const y1 = box.y + box.height;
-      const vx0 = viewport.scrollX;
-      const vy0 = viewport.scrollY;
-      const vx1 = viewport.scrollX + viewport.width;
-      const vy1 = viewport.scrollY + viewport.height;
-      if (x1 < vx0 || x0 > vx1 || y1 < vy0 || y0 > vy1) {
-        skipped += 1;
-        continue;
-      }
-      boxes.push({
-        ref,
-        x: x0 - viewport.scrollX,
-        y: y0 - viewport.scrollY,
-        w: Math.max(1, box.width),
-        h: Math.max(1, box.height),
-      });
-    } catch {
-      skipped += 1;
-    }
-  }
 
-  try {
-    if (boxes.length > 0) {
-      await page.evaluate((labels) => {
-        const existing = document.querySelectorAll("[data-openclaw-labels]");
-        existing.forEach((el) => el.remove());
+      try {
+        if (boxes.length > 0) {
+          await page.evaluate((labels) => {
+            const existing = document.querySelectorAll("[data-openclaw-labels]");
+            existing.forEach((el) => el.remove());
 
-        const root = document.createElement("div");
-        root.setAttribute("data-openclaw-labels", "1");
-        root.style.position = "fixed";
-        root.style.left = "0";
-        root.style.top = "0";
-        root.style.zIndex = "2147483647";
-        root.style.pointerEvents = "none";
-        root.style.fontFamily =
-          '"SF Mono","SFMono-Regular",Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace';
+            const root = document.createElement("div");
+            root.setAttribute("data-openclaw-labels", "1");
+            root.style.position = "fixed";
+            root.style.left = "0";
+            root.style.top = "0";
+            root.style.zIndex = "2147483647";
+            root.style.pointerEvents = "none";
+            root.style.fontFamily =
+              '"SF Mono","SFMono-Regular",Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace';
 
-        const clamp = (value: number, min: number, max: number) =>
-          Math.min(max, Math.max(min, value));
+            const clamp = (value: number, min: number, max: number) =>
+              Math.min(max, Math.max(min, value));
 
-        for (const label of labels) {
-          const box = document.createElement("div");
-          box.setAttribute("data-openclaw-labels", "1");
-          box.style.position = "absolute";
-          box.style.left = `${label.x}px`;
-          box.style.top = `${label.y}px`;
-          box.style.width = `${label.w}px`;
-          box.style.height = `${label.h}px`;
-          box.style.border = "2px solid #ffb020";
-          box.style.boxSizing = "border-box";
+            for (const label of labels) {
+              const box = document.createElement("div");
+              box.setAttribute("data-openclaw-labels", "1");
+              box.style.position = "absolute";
+              box.style.left = `${label.x}px`;
+              box.style.top = `${label.y}px`;
+              box.style.width = `${label.w}px`;
+              box.style.height = `${label.h}px`;
+              box.style.border = "2px solid #ffb020";
+              box.style.boxSizing = "border-box";
 
-          const tag = document.createElement("div");
-          tag.setAttribute("data-openclaw-labels", "1");
-          tag.textContent = label.ref;
-          tag.style.position = "absolute";
-          tag.style.left = `${label.x}px`;
-          tag.style.top = `${clamp(label.y - 18, 0, 20000)}px`;
-          tag.style.background = "#ffb020";
-          tag.style.color = "#1a1a1a";
-          tag.style.fontSize = "12px";
-          tag.style.lineHeight = "14px";
-          tag.style.padding = "1px 4px";
-          tag.style.borderRadius = "3px";
-          tag.style.boxShadow = "0 1px 2px rgba(0,0,0,0.35)";
-          tag.style.whiteSpace = "nowrap";
+              const tag = document.createElement("div");
+              tag.setAttribute("data-openclaw-labels", "1");
+              tag.textContent = label.ref;
+              tag.style.position = "absolute";
+              tag.style.left = `${label.x}px`;
+              tag.style.top = `${clamp(label.y - 18, 0, 20000)}px`;
+              tag.style.background = "#ffb020";
+              tag.style.color = "#1a1a1a";
+              tag.style.fontSize = "12px";
+              tag.style.lineHeight = "14px";
+              tag.style.padding = "1px 4px";
+              tag.style.borderRadius = "3px";
+              tag.style.boxShadow = "0 1px 2px rgba(0,0,0,0.35)";
+              tag.style.whiteSpace = "nowrap";
 
-          root.appendChild(box);
-          root.appendChild(tag);
+              root.appendChild(box);
+              root.appendChild(tag);
+            }
+
+            document.documentElement.appendChild(root);
+          }, boxes);
         }
 
-        document.documentElement.appendChild(root);
-      }, boxes);
-    }
-
-    const buffer = await page.screenshot({ type });
-    return { buffer, labels: boxes.length, skipped };
-  } finally {
-    await page
-      .evaluate(() => {
-        const existing = document.querySelectorAll("[data-openclaw-labels]");
-        existing.forEach((el) => el.remove());
-      })
-      .catch(() => {});
-  }
+        const buffer = await page.screenshot({ type });
+        return { buffer, labels: boxes.length, skipped };
+      } finally {
+        await page
+          .evaluate(() => {
+            const existing = document.querySelectorAll("[data-openclaw-labels]");
+            existing.forEach((el) => el.remove());
+          })
+          .catch(() => {});
+      }
+    },
+  });
 }
 
 export async function setInputFilesViaPlaywright(opts: {
@@ -1198,6 +1320,7 @@ async function executeSingleAction(
         delayMs: action.delayMs,
         timeoutMs: action.timeoutMs,
         ssrfPolicy,
+        signal,
       });
       break;
     case "type":
@@ -1211,6 +1334,7 @@ async function executeSingleAction(
         slowly: action.slowly,
         timeoutMs: action.timeoutMs,
         ssrfPolicy,
+        signal,
       });
       break;
     case "press":
@@ -1220,6 +1344,7 @@ async function executeSingleAction(
         key: action.key,
         delayMs: action.delayMs,
         ssrfPolicy,
+        signal,
       });
       break;
     case "hover":
@@ -1229,6 +1354,7 @@ async function executeSingleAction(
         ref: action.ref,
         selector: action.selector,
         timeoutMs: action.timeoutMs,
+        signal,
       });
       break;
     case "scrollIntoView":
@@ -1238,6 +1364,7 @@ async function executeSingleAction(
         ref: action.ref,
         selector: action.selector,
         timeoutMs: action.timeoutMs,
+        signal,
       });
       break;
     case "drag":
@@ -1249,6 +1376,7 @@ async function executeSingleAction(
         endRef: action.endRef,
         endSelector: action.endSelector,
         timeoutMs: action.timeoutMs,
+        signal,
       });
       break;
     case "select":
@@ -1259,6 +1387,7 @@ async function executeSingleAction(
         selector: action.selector,
         values: action.values,
         timeoutMs: action.timeoutMs,
+        signal,
       });
       break;
     case "fill":
@@ -1267,6 +1396,7 @@ async function executeSingleAction(
         targetId: effectiveTargetId,
         fields: action.fields,
         timeoutMs: action.timeoutMs,
+        signal,
       });
       break;
     case "resize":
@@ -1275,6 +1405,7 @@ async function executeSingleAction(
         targetId: effectiveTargetId,
         width: action.width,
         height: action.height,
+        signal,
       });
       break;
     case "wait":
@@ -1312,6 +1443,7 @@ async function executeSingleAction(
       await closePageViaPlaywright({
         cdpUrl,
         targetId: effectiveTargetId,
+        signal,
       });
       break;
     case "batch":
