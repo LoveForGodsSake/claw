@@ -551,9 +551,17 @@ async function sweepSubagentRuns() {
     const now = Date.now();
     let mutated = false;
     for (const [runId, entry] of subagentRuns.entries()) {
-      // Session-mode runs have no archiveAtMs — apply absolute TTL after cleanup completes.
-      // Use cleanupCompletedAt (not endedAt) to avoid interrupting deferred cleanup flows.
       if (!entry.archiveAtMs) {
+        // Session-mode rows are bound to the child session key, not the run:
+        // killSubagentRun (src/agents/subagent-control.ts) marks the run
+        // terminated on KILLED/ERROR without deleting the session entry, so the
+        // child can still be reused via sessions.send and skipA2A must keep
+        // seeing spawnMode:"session". session-delete — routed through
+        // purgeSubagentRunsForSessionKey in cleanupSessionBeforeMutation — is
+        // the sole removal path; the per-round TTL does not apply here.
+        if (entry.spawnMode === "session") {
+          continue;
+        }
         if (
           typeof entry.cleanupCompletedAt === "number" &&
           now - entry.cleanupCompletedAt > SESSION_RUN_TTL_MS
@@ -810,6 +818,51 @@ export function markSubagentRunTerminated(params: {
   reason?: string;
 }): number {
   return subagentRunManager.markSubagentRunTerminated(params);
+}
+
+// Invoked when a gateway session is deleted or reset. Purges session-mode run
+// records tied to the child session key so entries sitting in COMPLETE (kept
+// alive across rounds by the sweep policy) do not leak after their underlying
+// session is gone. Run-mode entries are left to the regular TTL sweep to avoid
+// racing with in-flight subagent runs.
+export function purgeSubagentRunsForSessionKey(childSessionKey: string): number {
+  const key = childSessionKey.trim();
+  if (!key) {
+    return 0;
+  }
+  // Pull in any disk-resident rows so session-mode runs created by other
+  // worker processes are visible to the purge. Read paths merge disk state via
+  // getSubagentRunsSnapshotForRead, so a cross-worker row must be removed here
+  // too — otherwise it would linger on disk indefinitely (sweepSubagentRuns
+  // skips all spawnMode:"session" entries, and persistSubagentRuns would keep
+  // writing the stale row back on every persist). mergeOnly preserves the
+  // memory-first semantics used on startup restore.
+  subagentRegistryDeps.restoreSubagentRunsFromDisk({
+    runs: subagentRuns,
+    mergeOnly: true,
+  });
+  const runIds = findRunIdsByChildSessionKey(key);
+  if (runIds.length === 0) {
+    return 0;
+  }
+  let removed = 0;
+  for (const runId of runIds) {
+    const entry = subagentRuns.get(runId);
+    if (!entry || entry.spawnMode !== "session") {
+      continue;
+    }
+    clearPendingLifecycleError(runId);
+    if (!entry.retainAttachmentsOnKeep) {
+      void safeRemoveAttachmentsDir(entry);
+    }
+    if (subagentRuns.delete(runId)) {
+      removed += 1;
+    }
+  }
+  if (removed > 0) {
+    persistSubagentRuns();
+  }
+  return removed;
 }
 
 export function listSubagentRunsForRequester(
