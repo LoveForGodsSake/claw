@@ -1,5 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+type RequestAuthResult =
+  | {
+      ok: true;
+      apiKey?: string;
+      headers?: Record<string, string>;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
 const hoisted = vi.hoisted(() => ({
   completeMock: vi.fn(),
   ensureOpenClawModelsJsonMock: vi.fn(async () => {}),
@@ -17,6 +28,10 @@ const hoisted = vi.hoisted(() => ({
   setRuntimeApiKeyMock: vi.fn(),
   discoverModelsMock: vi.fn(),
   fetchMock: vi.fn(),
+  getApiKeyAndHeadersMock: vi.fn<(model: unknown) => Promise<RequestAuthResult>>(async () => ({
+    ok: true,
+    apiKey: "oauth-test", // pragma: allowlist secret
+  })),
 }));
 const {
   completeMock,
@@ -27,6 +42,7 @@ const {
   setRuntimeApiKeyMock,
   discoverModelsMock,
   fetchMock,
+  getApiKeyAndHeadersMock,
 } = hoisted;
 
 vi.mock("@mariozechner/pi-ai", async () => {
@@ -86,6 +102,7 @@ describe("describeImageWithModel", () => {
         input: ["text", "image"],
         baseUrl: "https://api.minimax.io/anthropic",
       })),
+      getApiKeyAndHeaders: getApiKeyAndHeadersMock,
     });
   });
 
@@ -107,6 +124,7 @@ describe("describeImageWithModel", () => {
       model: "MiniMax-VL-01",
     });
     expect(ensureOpenClawModelsJsonMock).toHaveBeenCalled();
+    expect(getApiKeyAndHeadersMock).toHaveBeenCalled();
     expect(getApiKeyForModelMock).toHaveBeenCalled();
     expect(requireApiKeyMock).toHaveBeenCalled();
     expect(setRuntimeApiKeyMock).toHaveBeenCalledWith("minimax-portal", "oauth-test");
@@ -227,6 +245,247 @@ describe("describeImageWithModel", () => {
     );
     const [, context] = completeMock.mock.calls[0] ?? [];
     expect(context?.messages?.[0]?.content).toHaveLength(1);
+  });
+
+  it("forwards provider headers from model registry auth to complete", async () => {
+    discoverModelsMock.mockReturnValue({
+      find: vi.fn(() => ({
+        provider: "openai-compatible",
+        id: "custom-image-model",
+        input: ["text", "image"],
+        baseUrl: "https://example.com/v1",
+      })),
+      getApiKeyAndHeaders: getApiKeyAndHeadersMock.mockResolvedValueOnce({
+        ok: true,
+        apiKey: "oauth-test", // pragma: allowlist secret
+        headers: {
+          "User-Agent": "OpenClaw-Test",
+          "X-Custom-Header": "from-model-registry",
+        },
+      }),
+    });
+    completeMock.mockResolvedValue({
+      role: "assistant",
+      api: "openai-responses",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      content: [{ type: "text", text: "headers ok" }],
+    });
+
+    const result = await describeImageWithModel({
+      cfg: {},
+      agentDir: "/tmp/openclaw-agent",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      buffer: Buffer.from("png-bytes"),
+      fileName: "image.png",
+      mime: "image/png",
+      prompt: "Describe the image.",
+      timeoutMs: 1000,
+    });
+
+    expect(result).toEqual({
+      text: "headers ok",
+      model: "custom-image-model",
+    });
+    expect(getApiKeyAndHeadersMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "openai-compatible",
+        id: "custom-image-model",
+      }),
+    );
+    expect(getApiKeyForModelMock).toHaveBeenCalled();
+    expect(completeMock).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Object),
+      expect.objectContaining({
+        apiKey: "oauth-test",
+        headers: {
+          "User-Agent": "OpenClaw-Test",
+          "X-Custom-Header": "from-model-registry",
+        },
+      }),
+    );
+  });
+
+  it("prefers profile-selected api key when registry returns api key and headers", async () => {
+    getApiKeyForModelMock.mockResolvedValueOnce({
+      apiKey: "profile-key", // pragma: allowlist secret
+      source: "test-profile",
+      mode: "oauth",
+    });
+    discoverModelsMock.mockReturnValue({
+      find: vi.fn(() => ({
+        provider: "openai-compatible",
+        id: "custom-image-model",
+        input: ["text", "image"],
+        baseUrl: "https://example.com/v1",
+      })),
+      getApiKeyAndHeaders: getApiKeyAndHeadersMock.mockResolvedValueOnce({
+        ok: true,
+        apiKey: "registry-key", // pragma: allowlist secret
+        headers: {
+          "User-Agent": "OpenClaw-Test",
+          "X-Custom-Header": "from-model-registry",
+        },
+      }),
+    });
+    completeMock.mockResolvedValue({
+      role: "assistant",
+      api: "openai-responses",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      content: [{ type: "text", text: "profile auth ok" }],
+    });
+
+    const result = await describeImageWithModel({
+      cfg: {},
+      agentDir: "/tmp/openclaw-agent",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      profile: "openai-compatible:work",
+      buffer: Buffer.from("png-bytes"),
+      fileName: "image.png",
+      mime: "image/png",
+      prompt: "Describe the image.",
+      timeoutMs: 1000,
+    });
+
+    expect(result).toEqual({
+      text: "profile auth ok",
+      model: "custom-image-model",
+    });
+    expect(getApiKeyForModelMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profileId: "openai-compatible:work",
+      }),
+    );
+    expect(completeMock).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Object),
+      expect.objectContaining({
+        apiKey: "profile-key",
+        headers: {
+          "User-Agent": "OpenClaw-Test",
+          "X-Custom-Header": "from-model-registry",
+        },
+      }),
+    );
+    expect(setRuntimeApiKeyMock).toHaveBeenCalledWith("openai-compatible", "profile-key");
+    const setRuntimeCallOrder = setRuntimeApiKeyMock.mock.invocationCallOrder[0];
+    const requestAuthCallOrder = getApiKeyAndHeadersMock.mock.invocationCallOrder[0];
+    expect(setRuntimeCallOrder).toBeDefined();
+    expect(requestAuthCallOrder).toBeDefined();
+    expect(setRuntimeCallOrder).toBeLessThan(requestAuthCallOrder);
+  });
+
+  it("falls back to getApiKeyForModel when registry auth lookup is unavailable", async () => {
+    discoverModelsMock.mockReturnValue({
+      find: vi.fn(() => ({
+        provider: "openai-compatible",
+        id: "custom-image-model",
+        input: ["text", "image"],
+        baseUrl: "https://example.com/v1",
+      })),
+    });
+    completeMock.mockResolvedValue({
+      role: "assistant",
+      api: "openai-responses",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      content: [{ type: "text", text: "fallback ok" }],
+    });
+
+    const result = await describeImageWithModel({
+      cfg: {},
+      agentDir: "/tmp/openclaw-agent",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      buffer: Buffer.from("png-bytes"),
+      fileName: "image.png",
+      mime: "image/png",
+      prompt: "Describe the image.",
+      timeoutMs: 1000,
+    });
+
+    expect(result).toEqual({
+      text: "fallback ok",
+      model: "custom-image-model",
+    });
+    expect(getApiKeyForModelMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: expect.objectContaining({
+          provider: "openai-compatible",
+          id: "custom-image-model",
+        }),
+      }),
+    );
+    expect(completeMock).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Object),
+      expect.not.objectContaining({
+        headers: expect.anything(),
+      }),
+    );
+  });
+
+  it("falls back to getApiKeyForModel when registry auth lookup throws", async () => {
+    discoverModelsMock.mockReturnValue({
+      find: vi.fn(() => ({
+        provider: "openai-compatible",
+        id: "custom-image-model",
+        input: ["text", "image"],
+        baseUrl: "https://example.com/v1",
+      })),
+      getApiKeyAndHeaders: getApiKeyAndHeadersMock.mockRejectedValueOnce(
+        new Error("lookup failed"),
+      ),
+    });
+    completeMock.mockResolvedValue({
+      role: "assistant",
+      api: "openai-responses",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      stopReason: "stop",
+      timestamp: Date.now(),
+      content: [{ type: "text", text: "fallback throw ok" }],
+    });
+
+    const result = await describeImageWithModel({
+      cfg: {},
+      agentDir: "/tmp/openclaw-agent",
+      provider: "openai-compatible",
+      model: "custom-image-model",
+      profile: "openai-compatible:work",
+      buffer: Buffer.from("png-bytes"),
+      fileName: "image.png",
+      mime: "image/png",
+      prompt: "Describe the image.",
+      timeoutMs: 1000,
+    });
+
+    expect(result).toEqual({
+      text: "fallback throw ok",
+      model: "custom-image-model",
+    });
+    expect(getApiKeyForModelMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profileId: "openai-compatible:work",
+      }),
+    );
+    expect(completeMock).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Object),
+      expect.not.objectContaining({
+        headers: expect.anything(),
+      }),
+    );
   });
 
   it("normalizes deprecated google flash ids before lookup and keeps profile auth selection", async () => {
