@@ -1771,8 +1771,7 @@ export async function runDreamingSweepPhases(params: {
     cfg: params.cfg,
   });
   if (light.enabled && light.limit > 0) {
-    const lightCooldownMs = estimateCronIntervalMs(light.cron) ?? DEFAULT_LIGHT_COOLDOWN_MS;
-    if (isPhaseOnCooldown(cooldownStore, "light", nowMs, lightCooldownMs)) {
+    if (isPhaseOnCooldown(cooldownStore, "light", nowMs, DEFAULT_LIGHT_COOLDOWN_MS)) {
       params.logger.info(
         `memory-core: light dreaming skipped — still within cooldown period [workspace=${params.workspaceDir}].`,
       );
@@ -1794,8 +1793,7 @@ export async function runDreamingSweepPhases(params: {
     cfg: params.cfg,
   });
   if (rem.enabled && rem.limit > 0) {
-    const remCooldownMs = estimateCronIntervalMs(rem.cron) ?? DEFAULT_REM_COOLDOWN_MS;
-    if (isPhaseOnCooldown(cooldownStore, "rem", nowMs, remCooldownMs)) {
+    if (isPhaseOnCooldown(cooldownStore, "rem", nowMs, DEFAULT_REM_COOLDOWN_MS)) {
       params.logger.info(
         `memory-core: rem dreaming skipped — still within cooldown period [workspace=${params.workspaceDir}].`,
       );
