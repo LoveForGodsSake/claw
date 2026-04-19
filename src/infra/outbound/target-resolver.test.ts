@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   listGroupsLive: vi.fn(),
   resolveTarget: vi.fn(),
   getChannelPlugin: vi.fn(),
+  getActivePluginRegistry: vi.fn(() => null),
+  getActivePluginChannelRegistry: vi.fn(() => null),
   getActivePluginChannelRegistryVersion: vi.fn(() => 1),
 }));
 
@@ -28,8 +30,8 @@ vi.mock("../../channels/plugins/registry-loaded-read.js", () => ({
 }));
 
 vi.mock("../../plugins/runtime.js", () => ({
-  getActivePluginChannelRegistry: () => null,
-  getActivePluginRegistry: () => null,
+  getActivePluginRegistry: () => mocks.getActivePluginRegistry(),
+  getActivePluginChannelRegistry: () => mocks.getActivePluginChannelRegistry(),
   getActivePluginChannelRegistryVersion: () => mocks.getActivePluginChannelRegistryVersion(),
 }));
 
@@ -45,6 +47,10 @@ beforeEach(() => {
   mocks.listGroupsLive.mockReset();
   mocks.resolveTarget.mockReset();
   mocks.getChannelPlugin.mockReset();
+  mocks.getActivePluginRegistry.mockReset();
+  mocks.getActivePluginRegistry.mockReturnValue(null);
+  mocks.getActivePluginChannelRegistry.mockReset();
+  mocks.getActivePluginChannelRegistry.mockReturnValue(null);
   mocks.getActivePluginChannelRegistryVersion.mockReset();
   mocks.getActivePluginChannelRegistryVersion.mockReturnValue(1);
   resetDirectoryCache();
