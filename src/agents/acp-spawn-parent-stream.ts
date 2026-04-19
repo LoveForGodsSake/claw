@@ -77,6 +77,7 @@ export function startAcpSpawnParentStreamRelay(params: {
   logPath?: string;
   deliveryContext?: DeliveryContext;
   surfaceUpdates?: boolean;
+  allowSessionKeyErrorFallback?: boolean;
   streamFlushMs?: number;
   noOutputNoticeMs?: number;
   noOutputPollMs?: number;
@@ -85,10 +86,13 @@ export function startAcpSpawnParentStreamRelay(params: {
 }): AcpSpawnParentRelayHandle {
   const runId = normalizeOptionalString(params.runId) ?? "";
   const parentSessionKey = normalizeOptionalString(params.parentSessionKey) ?? "";
+  const childSessionKey = normalizeOptionalString(params.childSessionKey) ?? "";
   if (!runId || !parentSessionKey) {
     return {
       dispose: () => {},
+      markRunIdResolved: () => {},
       notifyStarted: () => {},
+      isTerminalStateReached: () => false,
     };
   }
 
@@ -219,11 +223,20 @@ export function startAcpSpawnParentStreamRelay(params: {
   };
 
   let disposed = false;
+  let reachedTerminalState = false;
   let pendingText = "";
   let lastProgressAt = Date.now();
   let stallNotified = false;
   let flushTimer: NodeJS.Timeout | undefined;
   let relayLifetimeTimer: NodeJS.Timeout | undefined;
+  const relayCreatedAt = Date.now();
+  let allowSessionKeyErrorFallback = params.allowSessionKeyErrorFallback !== false;
+  let observedChildRunId: string | undefined;
+  let pendingRunIdResolution = false;
+  let childLifecycleStarted = false;
+
+  const matchesTrackedRunId = (candidateRunId: string) =>
+    candidateRunId === runId || candidateRunId === observedChildRunId;
 
   const clearFlushTimer = () => {
     if (!flushTimer) {
@@ -305,11 +318,14 @@ export function startAcpSpawnParentStreamRelay(params: {
   }
 
   const unsubscribe = onAgentEvent((event) => {
-    if (disposed || event.runId !== runId) {
+    if (disposed) {
       return;
     }
 
     if (event.stream === "assistant") {
+      if (!matchesTrackedRunId(event.runId)) {
+        return;
+      }
       const data = event.data;
       const assistantPhase = normalizeAssistantPhase(
         (data as { phase?: unknown } | undefined)?.phase,
@@ -361,8 +377,36 @@ export function startAcpSpawnParentStreamRelay(params: {
     }
 
     const phase = normalizeOptionalString((event.data as { phase?: unknown } | undefined)?.phase);
+    const eventSessionKey = normalizeOptionalString(event.sessionKey);
+    const matchesChildSessionKey =
+      eventSessionKey === childSessionKey && event.ts >= relayCreatedAt;
+
+    if (phase === "start" && matchesChildSessionKey) {
+      childLifecycleStarted = true;
+      if (!observedChildRunId && event.runId !== runId) {
+        observedChildRunId = event.runId;
+        logEvent("lifecycle_run_id_observed", {
+          observedRunId: observedChildRunId,
+        });
+      }
+      if (pendingRunIdResolution) {
+        allowSessionKeyErrorFallback = false;
+        pendingRunIdResolution = false;
+      }
+    }
+
+    const matchesRunId = matchesTrackedRunId(event.runId);
+    const matchesChildErrorFallback =
+      phase === "error" &&
+      allowSessionKeyErrorFallback &&
+      matchesChildSessionKey &&
+      (observedChildRunId == null || event.runId === observedChildRunId);
+    if (!matchesRunId && !matchesChildErrorFallback) {
+      return;
+    }
     logEvent("lifecycle", { phase: phase ?? "unknown", data: event.data });
     if (phase === "end") {
+      reachedTerminalState = true;
       flushPending();
       const startedAt = toFiniteNumber(
         (event.data as { startedAt?: unknown } | undefined)?.startedAt,
@@ -385,6 +429,7 @@ export function startAcpSpawnParentStreamRelay(params: {
     }
 
     if (phase === "error") {
+      reachedTerminalState = true;
       flushPending();
       const errorText = normalizeOptionalString(
         (event.data as { error?: unknown } | undefined)?.error,
@@ -412,11 +457,22 @@ export function startAcpSpawnParentStreamRelay(params: {
 
   return {
     dispose,
+    markRunIdResolved: () => {
+      if (childLifecycleStarted) {
+        allowSessionKeyErrorFallback = false;
+        pendingRunIdResolution = false;
+        return;
+      }
+      pendingRunIdResolution = true;
+    },
     notifyStarted: emitStartNotice,
+    isTerminalStateReached: () => reachedTerminalState,
   };
 }
 
 export type AcpSpawnParentRelayHandle = {
   dispose: () => void;
+  markRunIdResolved: () => void;
   notifyStarted: () => void;
+  isTerminalStateReached: () => boolean;
 };
