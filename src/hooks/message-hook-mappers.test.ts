@@ -131,8 +131,88 @@ describe("message hook mappers", () => {
     );
   });
 
+  it("bounds inbound media arrays before exposing hook payloads", () => {
+    const canonical = deriveInboundMessageHookContext(
+      makeInboundCtx({
+        MediaPath: undefined,
+        MediaType: undefined,
+        MediaPaths: [
+          "/tmp/1.jpg",
+          "/tmp/2.jpg",
+          "/tmp/3.jpg",
+          "/tmp/4.jpg",
+          "/tmp/5.jpg",
+          "/tmp/6.jpg",
+          "/tmp/7.jpg",
+          "/tmp/8.jpg",
+          "/tmp/9.jpg",
+          "/tmp/10.jpg",
+          "/tmp/11.jpg",
+          "/tmp/12.jpg",
+          "/tmp/13.jpg",
+          "/tmp/14.jpg",
+          "/tmp/15.jpg",
+          "/tmp/16.jpg",
+          "/tmp/17.jpg",
+          "",
+          "x".repeat(2049),
+        ],
+        MediaTypes: [
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "image/jpeg",
+          "x".repeat(2049),
+        ],
+      }),
+    );
+
+    expect(canonical.mediaPaths).toHaveLength(16);
+    expect(canonical.mediaPaths?.[0]).toBe("/tmp/1.jpg");
+    expect(canonical.mediaPaths?.at(-1)).toBe("/tmp/16.jpg");
+    expect(canonical.mediaTypes).toHaveLength(16);
+    expect(canonical.mediaType).toBe("image/jpeg");
+  });
+
+  it("keeps media path/type pairing aligned when filtering invalid entries", () => {
+    const canonical = deriveInboundMessageHookContext(
+      makeInboundCtx({
+        MediaPath: undefined,
+        MediaType: undefined,
+        MediaPaths: ["x".repeat(2049), "/tmp/ramp.jpg"],
+        MediaTypes: ["image/png", "image/jpeg"],
+      }),
+    );
+
+    expect(canonical.mediaPath).toBe("/tmp/ramp.jpg");
+    expect(canonical.mediaType).toBe("image/jpeg");
+    expect(canonical.mediaPaths).toEqual(["/tmp/ramp.jpg"]);
+    expect(canonical.mediaTypes).toEqual(["image/jpeg"]);
+  });
+
   it("maps canonical inbound context to plugin/internal received payloads", () => {
-    const canonical = deriveInboundMessageHookContext(makeInboundCtx({ TopicName: "Deployments" }));
+    const canonical = deriveInboundMessageHookContext(
+      makeInboundCtx({
+        TopicName: "Deployments",
+        MediaPath: undefined,
+        MediaType: undefined,
+        MediaPaths: ["/tmp/tree.jpg", "/tmp/ramp.jpg"],
+        MediaTypes: ["image/jpeg", "image/jpeg"],
+      }),
+    );
 
     expect(toPluginMessageContext(canonical)).toEqual({
       channelId: "demo-chat",
@@ -143,6 +223,10 @@ describe("message hook mappers", () => {
       from: "demo-chat:user:123",
       content: "commands-body",
       timestamp: 1710000000,
+      mediaPath: "/tmp/tree.jpg",
+      mediaType: "image/jpeg",
+      mediaPaths: ["/tmp/tree.jpg", "/tmp/ramp.jpg"],
+      mediaTypes: ["image/jpeg", "image/jpeg"],
       metadata: expect.objectContaining({
         messageId: "msg-1",
         senderName: "User One",
@@ -158,6 +242,10 @@ describe("message hook mappers", () => {
       accountId: "acc-1",
       conversationId: "demo-chat:chat:456",
       messageId: "msg-1",
+      mediaPath: "/tmp/tree.jpg",
+      mediaType: "image/jpeg",
+      mediaPaths: ["/tmp/tree.jpg", "/tmp/ramp.jpg"],
+      mediaTypes: ["image/jpeg", "image/jpeg"],
       metadata: expect.objectContaining({
         senderUsername: "userone",
         senderE164: "+15551234567",
@@ -215,7 +303,15 @@ describe("message hook mappers", () => {
 
   it("maps transcribed and preprocessed internal payloads", () => {
     const cfg = {} as OpenClawConfig;
-    const canonical = deriveInboundMessageHookContext(makeInboundCtx({ Transcript: undefined }));
+    const canonical = deriveInboundMessageHookContext(
+      makeInboundCtx({
+        Transcript: undefined,
+        MediaPath: undefined,
+        MediaType: undefined,
+        MediaPaths: ["/tmp/tree.jpg", "/tmp/ramp.jpg"],
+        MediaTypes: ["image/jpeg", "image/jpeg"],
+      }),
+    );
 
     const transcribed = toInternalMessageTranscribedContext(canonical, cfg);
     expect(transcribed.transcript).toBe("");
@@ -225,6 +321,10 @@ describe("message hook mappers", () => {
     expect(preprocessed.transcript).toBeUndefined();
     expect(preprocessed.isGroup).toBe(true);
     expect(preprocessed.groupId).toBe("demo-chat:chat:456");
+    expect(preprocessed.mediaPath).toBe("/tmp/tree.jpg");
+    expect(preprocessed.mediaType).toBe("image/jpeg");
+    expect(preprocessed.mediaPaths).toEqual(["/tmp/tree.jpg", "/tmp/ramp.jpg"]);
+    expect(preprocessed.mediaTypes).toEqual(["image/jpeg", "image/jpeg"]);
     expect(preprocessed.cfg).toBe(cfg);
   });
 

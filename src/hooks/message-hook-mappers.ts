@@ -19,6 +19,50 @@ import type {
   MessageTranscribedHookContext,
 } from "./internal-hooks.js";
 
+const MAX_HOOK_MEDIA_ITEMS = 16;
+const MAX_HOOK_MEDIA_VALUE_LENGTH = 2048;
+
+function normalizeHookMediaValue(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0) {
+    return undefined;
+  }
+  if (value.length > MAX_HOOK_MEDIA_VALUE_LENGTH) {
+    return undefined;
+  }
+  return value;
+}
+
+function normalizeHookMediaPairs(
+  paths: unknown,
+  types: unknown,
+): {
+  mediaPaths?: string[];
+  mediaTypes?: string[];
+} {
+  if (!Array.isArray(paths) || !Array.isArray(types)) {
+    return {};
+  }
+  const mediaPaths: string[] = [];
+  const mediaTypes: string[] = [];
+  const pairCount = Math.min(paths.length, types.length);
+  for (let index = 0; index < pairCount; index += 1) {
+    const path = normalizeHookMediaValue(paths[index]);
+    const type = normalizeHookMediaValue(types[index]);
+    if (!path || !type) {
+      continue;
+    }
+    mediaPaths.push(path);
+    mediaTypes.push(type);
+    if (mediaPaths.length >= MAX_HOOK_MEDIA_ITEMS) {
+      break;
+    }
+  }
+  if (mediaPaths.length === 0 || mediaTypes.length === 0) {
+    return {};
+  }
+  return { mediaPaths, mediaTypes };
+}
+
 export type CanonicalInboundMessageHookContext = {
   from: string;
   to?: string;
@@ -85,16 +129,9 @@ export function deriveInboundMessageHookContext(
   );
   const conversationId = ctx.OriginatingTo ?? ctx.To ?? ctx.From ?? undefined;
   const isGroup = Boolean(ctx.GroupSubject || ctx.GroupChannel);
-  const mediaPaths = Array.isArray(ctx.MediaPaths)
-    ? ctx.MediaPaths.filter(
-        (value): value is string => typeof value === "string" && value.length > 0,
-      )
-    : undefined;
-  const mediaTypes = Array.isArray(ctx.MediaTypes)
-    ? ctx.MediaTypes.filter(
-        (value): value is string => typeof value === "string" && value.length > 0,
-      )
-    : undefined;
+  const { mediaPaths, mediaTypes } = normalizeHookMediaPairs(ctx.MediaPaths, ctx.MediaTypes);
+  const normalizedMediaPath = normalizeHookMediaValue(ctx.MediaPath);
+  const normalizedMediaType = normalizeHookMediaValue(ctx.MediaType);
   return {
     from: ctx.From ?? "",
     to: ctx.To,
@@ -122,8 +159,8 @@ export function deriveInboundMessageHookContext(
     provider: ctx.Provider,
     surface: ctx.Surface,
     threadId: ctx.MessageThreadId,
-    mediaPath: ctx.MediaPath ?? mediaPaths?.[0],
-    mediaType: ctx.MediaType ?? mediaTypes?.[0],
+    mediaPath: normalizedMediaPath ?? mediaPaths?.[0],
+    mediaType: normalizedMediaType ?? mediaTypes?.[0],
     mediaPaths,
     mediaTypes,
     originatingChannel: ctx.OriginatingChannel,
@@ -280,6 +317,10 @@ export function toPluginMessageReceivedEvent(
     from: canonical.from,
     content: canonical.content,
     timestamp: canonical.timestamp,
+    mediaPath: canonical.mediaPath,
+    mediaType: canonical.mediaType,
+    mediaPaths: canonical.mediaPaths,
+    mediaTypes: canonical.mediaTypes,
     metadata: {
       to: canonical.to,
       provider: canonical.provider,
@@ -321,6 +362,10 @@ export function toInternalMessageReceivedContext(
     accountId: canonical.accountId,
     conversationId: canonical.conversationId,
     messageId: canonical.messageId,
+    mediaPath: canonical.mediaPath,
+    mediaType: canonical.mediaType,
+    mediaPaths: canonical.mediaPaths,
+    mediaTypes: canonical.mediaTypes,
     metadata: {
       to: canonical.to,
       provider: canonical.provider,
@@ -380,6 +425,8 @@ function toInternalInboundMessageHookContextBase(canonical: CanonicalInboundMess
     surface: canonical.surface,
     mediaPath: canonical.mediaPath,
     mediaType: canonical.mediaType,
+    mediaPaths: canonical.mediaPaths,
+    mediaTypes: canonical.mediaTypes,
   };
 }
 
