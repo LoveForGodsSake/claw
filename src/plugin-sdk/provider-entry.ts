@@ -30,10 +30,12 @@ export type SingleProviderPluginCatalogOptions =
       allowExplicitBaseUrl?: boolean;
       run?: never;
       order?: never;
+      preserveDiscoveryOrder?: never;
     }
   | {
       run: ProviderPluginCatalog["run"];
       order?: ProviderPluginCatalog["order"];
+      preserveDiscoveryOrder?: ProviderPluginCatalog["preserveDiscoveryOrder"];
       buildProvider?: never;
       allowExplicitBaseUrl?: never;
     };
@@ -132,6 +134,9 @@ export function defineSingleProviderPluginEntry(options: SingleProviderPluginOpt
           catalog = {
             order: provider.catalog.order ?? "simple",
             run: catalogRun!,
+            ...(provider.catalog.preserveDiscoveryOrder !== undefined
+              ? { preserveDiscoveryOrder: provider.catalog.preserveDiscoveryOrder }
+              : {}),
           };
         } else {
           const buildProvider = provider.catalog.buildProvider;
