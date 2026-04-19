@@ -8,7 +8,8 @@ import {
   type StringSelectMenuInteraction,
   type UserSelectMenuInteraction,
 } from "@buape/carbon";
-import { ChannelType } from "discord-api-types/v10";
+import type { ModalSubmitLabelComponent } from "discord-api-types/v10";
+import { ChannelType, ComponentType } from "discord-api-types/v10";
 import { createChannelPairingChallengeIssuer } from "openclaw/plugin-sdk/channel-pairing";
 import { resolveCommandAuthorizedFromAuthorizers } from "openclaw/plugin-sdk/command-auth-native";
 import type { DiscordAccountConfig, OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
@@ -727,6 +728,36 @@ export function mapSelectValues(entry: DiscordComponentEntry, values: string[]):
   return values;
 }
 
+/**
+ * Read a RadioGroup's selected value directly from the raw interaction payload.
+ * Carbon's FieldsHandler reads `.values` (array) for non-TextInput components,
+ * but Discord's RadioGroup submission uses `.value` (singular string | null).
+ * This bypasses Carbon to read the correct field.
+ */
+function resolveRadioGroupValueFromRaw(
+  interaction: ModalInteraction,
+  fieldId: string,
+): string | null {
+  const rawData = interaction.rawData;
+  const components =
+    rawData && typeof rawData === "object"
+      ? (rawData as { data?: { components?: unknown } }).data?.components
+      : undefined;
+  if (!Array.isArray(components)) {
+    return null;
+  }
+  for (const component of components) {
+    // oxlint-disable-next-line @typescript-eslint/no-unsafe-enum-comparison -- ComponentType is a discriminated-union discriminant here; narrowing is intentional
+    if ((component as { type?: unknown }).type === ComponentType.Label) {
+      const sub = (component as ModalSubmitLabelComponent).component;
+      if (sub?.custom_id === fieldId && sub.type === ComponentType.RadioGroup) {
+        return sub.value ?? null;
+      }
+    }
+  }
+  return null;
+}
+
 export function resolveModalFieldValues(
   field: DiscordModalEntry["fields"][number],
   interaction: ModalInteraction,
@@ -737,15 +768,27 @@ export function resolveModalFieldValues(
     label: option.label,
   }));
   const required = field.required === true;
+
+  // Radio fields are resolved directly from the raw payload (bypassing Carbon's
+  // FieldsHandler). The required check is performed here, outside the try/catch,
+  // so a missing required radio value throws rather than being swallowed.
+  if (field.type === "radio") {
+    const value = resolveRadioGroupValueFromRaw(interaction, field.id);
+    if (required && !value) {
+      throw new Error(`Missing required field: ${field.id}`);
+    }
+    return value ? mapOptionLabels(optionLabels, [value]) : [];
+  }
+
   try {
     switch (field.type) {
       case "text": {
         const value = required ? fields.getText(field.id, true) : fields.getText(field.id);
         return value ? [value] : [];
       }
+
       case "select":
-      case "checkbox":
-      case "radio": {
+      case "checkbox": {
         const values = required
           ? fields.getStringSelect(field.id, true)
           : (fields.getStringSelect(field.id) ?? []);
@@ -774,6 +817,7 @@ export function resolveModalFieldValues(
         return [];
     }
   } catch (err) {
+    // Keep modal submissions non-fatal when Carbon/raw payload parsing drifts.
     logError(`agent modal: failed to read field ${field.id}: ${String(err)}`);
     return [];
   }
