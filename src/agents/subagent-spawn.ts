@@ -224,7 +224,7 @@ function sanitizeMountPathHint(value?: string): string | undefined {
   return trimmed;
 }
 
-async function cleanupProvisionalSession(
+export async function cleanupProvisionalSession(
   childSessionKey: string,
   options?: {
     emitLifecycleHooks?: boolean;
