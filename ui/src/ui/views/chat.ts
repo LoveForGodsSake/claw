@@ -1,7 +1,12 @@
 import { html, nothing, type TemplateResult } from "lit";
 import { ref } from "lit/directives/ref.js";
 import { repeat } from "lit/directives/repeat.js";
-import type { CompactionStatus, FallbackStatus } from "../app-tool-stream.ts";
+import type {
+  CompactionStatus,
+  FallbackStatus,
+  SubagentBlockingStatus,
+} from "../app-tool-stream.ts";
+import type { PlanApprovalRequest } from "../app-tool-stream.ts";
 import {
   CHAT_ATTACHMENT_ACCEPT,
   isSupportedChatAttachmentMimeType,
@@ -21,6 +26,15 @@ import {
   normalizeMessage,
   normalizeRoleForGrouping,
 } from "../chat/message-normalizer.ts";
+import {
+  // handleModeShortcut TODO(PR-8 follow-up): wire Ctrl+1-4 keyboard
+  // shortcuts on the chat surface. Skipping in this iteration since the
+  // chip menu + /plan slash command already cover the path; the
+  // shortcut needs a window-level keydown listener wired in app.ts.
+  type ModeDefinition,
+  renderModeSwitcher,
+  resolveCurrentMode,
+} from "../chat/mode-switcher.ts";
 import { PinnedMessages } from "../chat/pinned-messages.ts";
 import { getPinnedMessageSummary } from "../chat/pinned-summary.ts";
 import { messageMatchesSearchQuery } from "../chat/search-match.ts";
@@ -46,6 +60,7 @@ import type { ChatItem, MessageGroup, ToolCard } from "../types/chat-types.ts";
 import type { ChatAttachment, ChatQueueItem } from "../ui-types.ts";
 import { agentLogoUrl, resolveAgentAvatarUrl } from "./agents-utils.ts";
 import { renderMarkdownSidebar } from "./markdown-sidebar.ts";
+import { renderInlinePlanApproval } from "./plan-approval-inline.ts";
 import "../components/resizable-divider.ts";
 
 export type ChatProps = {
@@ -59,6 +74,9 @@ export type ChatProps = {
   canAbort?: boolean;
   compactionStatus?: CompactionStatus | null;
   fallbackStatus?: FallbackStatus | null;
+  /** Live-test iteration 1 Bug 3: bottom-toast for "subagents still running"
+   * when user clicks Approve while subagents are mid-flight. */
+  subagentBlockingStatus?: SubagentBlockingStatus | null;
   messages: unknown[];
   sideResult?: ChatSideResult | null;
   toolMessages: unknown[];
@@ -114,6 +132,49 @@ export type ChatProps = {
   onSplitRatioChange?: (ratio: number) => void;
   onChatScroll?: (event: Event) => void;
   basePath?: string;
+  /**
+   * PR-8 / #67721: invoked when the user picks a mode from the chip menu
+   * (or hits the Ctrl+1-4 keyboard shortcut). The host translates the
+   * `ModeDefinition` into the appropriate `sessions.patch` calls
+   * (planMode for plan, execSecurity/execAsk for permission modes).
+   * Optional so existing callers that don't yet wire it stay compiling.
+   */
+  onSetMode?: (mode: ModeDefinition) => void;
+  // PR-8 follow-up: inline plan approval card wiring. Optional so non-
+  // plan-mode embeddings of renderChat (tests, alt apps) keep compiling.
+  planApprovalRequest?: PlanApprovalRequest | null;
+  planApprovalBusy?: boolean;
+  planApprovalError?: string | null;
+  onPlanApprovalDecision?: (
+    decision: "approve" | "reject" | "edit",
+    feedback?: string,
+  ) => void | Promise<void>;
+  // PR-10 AskUserQuestion: route the user's answer to sessions.patch
+  // { planApproval: { action: "answer", answer: <text> }} via the
+  // host. Same approval-card surface, different action verb.
+  onPlanApprovalAnswer?: (answer: string) => void | Promise<void>;
+  /** Open the full plan content in the right sidebar (read-only viewer). */
+  onOpenPlanInSidebar?: (request: PlanApprovalRequest) => void;
+  /**
+   * Inline-revise textarea state owned by the host. When the user
+   * clicks Revise we open an inline textarea (no popup) — this state
+   * tracks open/draft so the textarea survives chat re-renders.
+   */
+  planApprovalReviseOpen?: boolean;
+  planApprovalReviseDraft?: string;
+  onPlanApprovalReviseOpen?: () => void;
+  onPlanApprovalReviseCancel?: () => void;
+  onPlanApprovalReviseDraftChange?: (text: string) => void;
+  /**
+   * PR-13 Bug 2: question-card "Other" inline-textarea props.
+   * Mirrors the revise pattern. Cancel returns to the option list.
+   */
+  planApprovalQuestionOtherOpen?: boolean;
+  planApprovalQuestionOtherDraft?: string;
+  onPlanApprovalQuestionOtherOpen?: () => void;
+  onPlanApprovalQuestionOtherCancel?: () => void;
+  onPlanApprovalQuestionOtherDraftChange?: (text: string) => void;
+  onPlanApprovalQuestionOtherSubmit?: () => void | Promise<void>;
 };
 
 const COMPACTION_TOAST_DURATION_MS = 5000;
@@ -297,6 +358,8 @@ interface ChatEphemeralState {
   searchOpen: boolean;
   searchQuery: string;
   pinnedExpanded: boolean;
+  /** PR-8 / #67721: mode-switcher chip menu open state. */
+  modeMenuOpen: boolean;
 }
 
 function createChatEphemeralState(): ChatEphemeralState {
@@ -313,6 +376,7 @@ function createChatEphemeralState(): ChatEphemeralState {
     searchOpen: false,
     searchQuery: "",
     pinnedExpanded: false,
+    modeMenuOpen: false,
   };
 }
 
@@ -420,6 +484,42 @@ function renderCompactionIndicator(status: CompactionStatus | null | undefined) 
     }
   }
   return nothing;
+}
+
+/**
+ * Live-test iteration 1 Bug 3: bottom-of-chat toast that fires when
+ * the user clicks Approve on a plan while the parent agent run still
+ * has open subagents. Mirrors the model-fallback toast pattern (CSS
+ * class `compaction-indicator--fallback`, 8s auto-dismiss, polite
+ * aria-live) so the user sees it in the same region as the fallback
+ * toast they already recognize.
+ */
+function renderSubagentBlockingIndicator(status: SubagentBlockingStatus | null | undefined) {
+  if (!status) {
+    return nothing;
+  }
+  const elapsed = Date.now() - status.occurredAt;
+  if (elapsed >= FALLBACK_TOAST_DURATION_MS) {
+    return nothing;
+  }
+  const tooltip =
+    status.openSubagentRunIds.length > 0
+      ? `Open subagents: ${status.openSubagentRunIds.slice(0, 5).join(", ")}${
+          status.openSubagentRunIds.length > 5
+            ? ` and ${status.openSubagentRunIds.length - 5} more`
+            : ""
+        }`
+      : status.message;
+  return html`
+    <div
+      class="compaction-indicator compaction-indicator--fallback"
+      role="status"
+      aria-live="polite"
+      title=${tooltip}
+    >
+      ${icons.brain} ${status.message}
+    </div>
+  `;
 }
 
 function renderFallbackIndicator(status: FallbackStatus | null | undefined) {
@@ -1395,6 +1495,7 @@ export function renderChat(props: ChatProps) {
         : nothing}
       ${renderSideResult(props.sideResult, props.onDismissSideResult)}
       ${renderFallbackIndicator(props.fallbackStatus)}
+      ${renderSubagentBlockingIndicator(props.subagentBlockingStatus)}
       ${renderCompactionIndicator(props.compactionStatus)}
       ${renderContextNotice(activeSession, props.sessions?.defaults?.contextTokens ?? null)}
       ${props.showNewMessages
@@ -1404,159 +1505,242 @@ export function renderChat(props: ChatProps) {
             </button>
           `
         : nothing}
+      ${props.planApprovalRequest && props.onPlanApprovalDecision
+        ? renderInlinePlanApproval({
+            request: props.planApprovalRequest,
+            busy: props.planApprovalBusy ?? false,
+            error: props.planApprovalError ?? null,
+            reviseOpen: props.planApprovalReviseOpen ?? false,
+            reviseDraft: props.planApprovalReviseDraft ?? "",
+            onApprove: () => void props.onPlanApprovalDecision!("approve"),
+            onAcceptWithEdits: () => void props.onPlanApprovalDecision!("edit"),
+            onReviseOpen: () => props.onPlanApprovalReviseOpen?.(),
+            onReviseCancel: () => props.onPlanApprovalReviseCancel?.(),
+            onReviseDraftChange: (text) => props.onPlanApprovalReviseDraftChange?.(text),
+            onReviseSubmit: () => {
+              const draft = (props.planApprovalReviseDraft ?? "").trim();
+              void props.onPlanApprovalDecision!("reject", draft || undefined);
+            },
+            onOpenPlan: () => {
+              if (props.planApprovalRequest && props.onOpenPlanInSidebar) {
+                props.onOpenPlanInSidebar(props.planApprovalRequest);
+              }
+            },
+            // PR-10 AskUserQuestion routing.
+            onAnswerOption: props.onPlanApprovalAnswer
+              ? (answer) => void props.onPlanApprovalAnswer!(answer)
+              : undefined,
+            // PR-13 Bug 2: inline-textarea "Other" path props.
+            questionOtherOpen: props.planApprovalQuestionOtherOpen ?? false,
+            questionOtherDraft: props.planApprovalQuestionOtherDraft ?? "",
+            onQuestionOtherOpen: () => props.onPlanApprovalQuestionOtherOpen?.(),
+            onQuestionOtherCancel: () => props.onPlanApprovalQuestionOtherCancel?.(),
+            onQuestionOtherDraftChange: (text) =>
+              props.onPlanApprovalQuestionOtherDraftChange?.(text),
+            onQuestionOtherSubmit: () => void props.onPlanApprovalQuestionOtherSubmit?.(),
+          })
+        : nothing}
 
-      <!-- Input bar -->
-      <div class="agent-chat__input">
-        ${renderSlashMenu(requestUpdate, props)} ${renderAttachmentPreview(props)}
+      <!--
+        Hide the chat input while a plan-approval card is showing —
+        prevents the user from typing into the wrong surface during
+        the approval moment. The card's own Revise textarea handles
+        feedback collection in-place.
 
-        <input
-          type="file"
-          accept=${CHAT_ATTACHMENT_ACCEPT}
-          multiple
-          class="agent-chat__file-input"
-          @change=${(e: Event) => handleFileSelect(e, props)}
-        />
+        PR-7 review fix (Copilot #3105170553 / #3105219639): only hide
+        the input when BOTH planApprovalRequest AND
+        onPlanApprovalDecision are present. Otherwise the user would
+        see neither the card (which requires the handler) nor the
+        input — leaving them with no way to interact. When the
+        decision handler isn't wired, leave the input visible so the
+        user can still chat.
+      -->
+      ${props.planApprovalRequest && props.onPlanApprovalDecision
+        ? nothing
+        : html`
+            <!-- Input bar -->
+            <div class="agent-chat__input">
+              ${renderSlashMenu(requestUpdate, props)} ${renderAttachmentPreview(props)}
 
-        ${vs.sttRecording && vs.sttInterimText
-          ? html`<div class="agent-chat__stt-interim">${vs.sttInterimText}</div>`
-          : nothing}
+              <input
+                type="file"
+                accept=${CHAT_ATTACHMENT_ACCEPT}
+                multiple
+                class="agent-chat__file-input"
+                @change=${(e: Event) => handleFileSelect(e, props)}
+              />
 
-        <textarea
-          ${ref((el) => el && adjustTextareaHeight(el as HTMLTextAreaElement))}
-          .value=${props.draft}
-          dir=${detectTextDirection(props.draft)}
-          ?disabled=${!props.connected}
-          @keydown=${handleKeyDown}
-          @input=${handleInput}
-          @paste=${(e: ClipboardEvent) => handlePaste(e, props)}
-          placeholder=${vs.sttRecording ? "Listening..." : placeholder}
-          rows="1"
-        ></textarea>
+              ${vs.sttRecording && vs.sttInterimText
+                ? html`<div class="agent-chat__stt-interim">${vs.sttInterimText}</div>`
+                : nothing}
 
-        <div class="agent-chat__toolbar">
-          <div class="agent-chat__toolbar-left">
-            <button
-              class="agent-chat__input-btn"
-              @click=${() => {
-                document.querySelector<HTMLInputElement>(".agent-chat__file-input")?.click();
-              }}
-              title="Attach file"
-              aria-label="Attach file"
-              ?disabled=${!props.connected}
-            >
-              ${icons.paperclip}
-            </button>
+              <textarea
+                ${ref((el) => el && adjustTextareaHeight(el as HTMLTextAreaElement))}
+                .value=${props.draft}
+                dir=${detectTextDirection(props.draft)}
+                ?disabled=${!props.connected}
+                @keydown=${handleKeyDown}
+                @input=${handleInput}
+                @paste=${(e: ClipboardEvent) => handlePaste(e, props)}
+                placeholder=${vs.sttRecording ? "Listening..." : placeholder}
+                rows="1"
+              ></textarea>
 
-            ${isSttSupported()
-              ? html`
-                  <button
-                    class="agent-chat__input-btn ${vs.sttRecording
-                      ? "agent-chat__input-btn--recording"
-                      : ""}"
-                    @click=${() => {
-                      if (vs.sttRecording) {
-                        stopStt();
-                        vs.sttRecording = false;
-                        vs.sttInterimText = "";
+              <div class="agent-chat__toolbar">
+                <div class="agent-chat__toolbar-left">
+                  ${(() => {
+                    // PR-8 / #67721: mode chip lives at the LEFT edge of the
+                    // toolbar (before paperclip) per user feedback — it's the
+                    // most-frequently-touched control on the input row.
+                    if (!props.onSetMode) {
+                      return nothing;
+                    }
+                    const currentMode = resolveCurrentMode(
+                      activeSession?.execSecurity,
+                      activeSession?.execAsk,
+                      activeSession?.planMode?.mode,
+                      // PR-10: surface "Plan ⚡" when the session has
+                      // auto-approve armed so the chip + tooltip match
+                      // the live runtime state.
+                      activeSession?.planMode?.autoApprove,
+                    );
+                    return renderModeSwitcher({
+                      currentMode,
+                      menuOpen: vs.modeMenuOpen,
+                      onToggleMenu: () => {
+                        vs.modeMenuOpen = !vs.modeMenuOpen;
                         requestUpdate();
-                      } else {
-                        const started = startStt({
-                          onTranscript: (text, isFinal) => {
-                            if (isFinal) {
-                              const current = getDraft();
-                              const sep = current && !current.endsWith(" ") ? " " : "";
-                              props.onDraftChange(current + sep + text);
-                              vs.sttInterimText = "";
-                            } else {
-                              vs.sttInterimText = text;
-                            }
-                            requestUpdate();
-                          },
-                          onStart: () => {
-                            vs.sttRecording = true;
-                            requestUpdate();
-                          },
-                          onEnd: () => {
-                            vs.sttRecording = false;
-                            vs.sttInterimText = "";
-                            requestUpdate();
-                          },
-                          onError: () => {
-                            vs.sttRecording = false;
-                            vs.sttInterimText = "";
-                            requestUpdate();
-                          },
-                        });
-                        if (started) {
-                          vs.sttRecording = true;
-                          requestUpdate();
-                        }
-                      }
+                      },
+                      onSelectMode: (mode) => {
+                        vs.modeMenuOpen = false;
+                        props.onSetMode!(mode);
+                        requestUpdate();
+                      },
+                    });
+                  })()}
+                  <button
+                    class="agent-chat__input-btn"
+                    @click=${() => {
+                      document.querySelector<HTMLInputElement>(".agent-chat__file-input")?.click();
                     }}
-                    title=${vs.sttRecording ? "Stop recording" : "Voice input"}
+                    title="Attach file"
+                    aria-label="Attach file"
                     ?disabled=${!props.connected}
                   >
-                    ${vs.sttRecording ? icons.micOff : icons.mic}
+                    ${icons.paperclip}
                   </button>
-                `
-              : nothing}
-            ${tokens ? html`<span class="agent-chat__token-count">${tokens}</span>` : nothing}
-          </div>
 
-          <div class="agent-chat__toolbar-right">
-            ${nothing /* search hidden for now */}
-            ${canAbort
-              ? nothing
-              : html`
+                  ${isSttSupported()
+                    ? html`
+                        <button
+                          class="agent-chat__input-btn ${vs.sttRecording
+                            ? "agent-chat__input-btn--recording"
+                            : ""}"
+                          @click=${() => {
+                            if (vs.sttRecording) {
+                              stopStt();
+                              vs.sttRecording = false;
+                              vs.sttInterimText = "";
+                              requestUpdate();
+                            } else {
+                              const started = startStt({
+                                onTranscript: (text, isFinal) => {
+                                  if (isFinal) {
+                                    const current = getDraft();
+                                    const sep = current && !current.endsWith(" ") ? " " : "";
+                                    props.onDraftChange(current + sep + text);
+                                    vs.sttInterimText = "";
+                                  } else {
+                                    vs.sttInterimText = text;
+                                  }
+                                  requestUpdate();
+                                },
+                                onStart: () => {
+                                  vs.sttRecording = true;
+                                  requestUpdate();
+                                },
+                                onEnd: () => {
+                                  vs.sttRecording = false;
+                                  vs.sttInterimText = "";
+                                  requestUpdate();
+                                },
+                                onError: () => {
+                                  vs.sttRecording = false;
+                                  vs.sttInterimText = "";
+                                  requestUpdate();
+                                },
+                              });
+                              if (started) {
+                                vs.sttRecording = true;
+                                requestUpdate();
+                              }
+                            }
+                          }}
+                          title=${vs.sttRecording ? "Stop recording" : "Voice input"}
+                          ?disabled=${!props.connected}
+                        >
+                          ${vs.sttRecording ? icons.micOff : icons.mic}
+                        </button>
+                      `
+                    : nothing}
+                  ${tokens ? html`<span class="agent-chat__token-count">${tokens}</span>` : nothing}
+                </div>
+
+                <div class="agent-chat__toolbar-right">
+                  ${nothing /* search hidden for now */}
+                  ${canAbort
+                    ? nothing
+                    : html`
+                        <button
+                          class="btn btn--ghost"
+                          @click=${props.onNewSession}
+                          title="New session"
+                          aria-label="New session"
+                        >
+                          ${icons.plus}
+                        </button>
+                      `}
                   <button
                     class="btn btn--ghost"
-                    @click=${props.onNewSession}
-                    title="New session"
-                    aria-label="New session"
+                    @click=${() => exportMarkdown(props)}
+                    title="Export"
+                    aria-label="Export chat"
+                    ?disabled=${props.messages.length === 0}
                   >
-                    ${icons.plus}
+                    ${icons.download}
                   </button>
-                `}
-            <button
-              class="btn btn--ghost"
-              @click=${() => exportMarkdown(props)}
-              title="Export"
-              aria-label="Export chat"
-              ?disabled=${props.messages.length === 0}
-            >
-              ${icons.download}
-            </button>
 
-            ${canAbort
-              ? html`
-                  <button
-                    class="chat-send-btn chat-send-btn--stop"
-                    @click=${props.onAbort}
-                    title="Stop"
-                    aria-label="Stop generating"
-                  >
-                    ${icons.stop}
-                  </button>
-                `
-              : html`
-                  <button
-                    class="chat-send-btn"
-                    @click=${() => {
-                      if (props.draft.trim()) {
-                        inputHistory.push(props.draft);
-                      }
-                      props.onSend();
-                    }}
-                    ?disabled=${!props.connected || props.sending}
-                    title=${isBusy ? "Queue" : "Send"}
-                    aria-label=${isBusy ? "Queue message" : "Send message"}
-                  >
-                    ${icons.send}
-                  </button>
-                `}
-          </div>
-        </div>
-      </div>
+                  ${canAbort
+                    ? html`
+                        <button
+                          class="chat-send-btn chat-send-btn--stop"
+                          @click=${props.onAbort}
+                          title="Stop"
+                          aria-label="Stop generating"
+                        >
+                          ${icons.stop}
+                        </button>
+                      `
+                    : html`
+                        <button
+                          class="chat-send-btn"
+                          @click=${() => {
+                            if (props.draft.trim()) {
+                              inputHistory.push(props.draft);
+                            }
+                            props.onSend();
+                          }}
+                          ?disabled=${!props.connected || props.sending}
+                          title=${isBusy ? "Queue" : "Send"}
+                          aria-label=${isBusy ? "Queue message" : "Send message"}
+                        >
+                          ${icons.send}
+                        </button>
+                      `}
+                </div>
+              </div>
+            </div>
+          `}
     </section>
   `;
 }

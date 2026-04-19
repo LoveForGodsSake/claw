@@ -73,6 +73,31 @@ export type RunEmbeddedPiAgentParams = {
   agentDir?: string;
   config?: OpenClawConfig;
   skillsSnapshot?: SkillSnapshot;
+  /**
+   * PR-8: current plan-mode value for this session, read from
+   * `SessionEntry.planMode.mode` by the caller (typically the auto-reply
+   * pipeline or chat send handler) and threaded through so the runner
+   * can arm the mutation gate without re-loading the session store on
+   * every tool call. Undefined or `"normal"` = mutation gate disarmed.
+   *
+   * Note: approval state (pending/approved/edited/rejected/timed_out)
+   * is mirrored onto `AgentRunContext.planApproval` at context-
+   * registration time rather than threaded as a separate param — that
+   * avoids per-turn protocol surgery and keeps detectors (see
+   * `resolveYieldDuringApprovedPlanInstruction`) pure lookups.
+   */
+  planMode?: "plan" | "normal";
+  /**
+   * Bug 3+4 fix: live-read accessor for the session's current planMode.
+   * Returns the LATEST mode from the in-memory SessionEntry on every
+   * call (O(1) map lookup, no disk I/O), bypassing the stale
+   * `planMode` snapshot captured at run-start. Threaded through to the
+   * mutation gate's HookContext so the gate can re-check after
+   * mid-turn approval transitions where the cached `planMode` is
+   * stale (sessions.patch flipped mode → "normal" but the runtime
+   * still has "plan" cached for the rest of the current run).
+   */
+  getLatestPlanMode?: () => "plan" | "normal" | undefined;
   prompt: string;
   images?: ImageContent[];
   imageOrder?: PromptImageOrderEntry[];

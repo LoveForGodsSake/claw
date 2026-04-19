@@ -171,6 +171,196 @@ export type SessionEntry = {
   execSecurity?: string;
   execAsk?: string;
   execNode?: string;
+  /**
+   * Plan-mode session state (PR-8). When `mode === "plan"`, the runtime
+   * mutation gate (src/agents/plan-mode/mutation-gate.ts) blocks
+   * write/edit/exec/etc. Read-only tools remain available. Set via
+   * `sessions.patch { planMode: "plan" | "normal" }` from the UI mode
+   * switcher OR by the `enter_plan_mode` agent tool. Clearing back to
+   * "normal" releases the gate.
+   *
+   * Stored as a structural type rather than importing
+   * `PlanModeSessionState` from `src/agents/plan-mode/types.ts` to avoid
+   * an `agents/*` → `config/sessions/*` dependency on what is still a
+   * transitional plan-mode lib (PR #67538). The shape mirrors that type
+   * and is enforced via Zod at sessions.patch time.
+   */
+  planMode?: {
+    mode: "plan" | "normal";
+    approval: "none" | "pending" | "approved" | "edited" | "rejected" | "timed_out";
+    enteredAt?: number;
+    confirmedAt?: number;
+    updatedAt?: number;
+    feedback?: string;
+    rejectionCount: number;
+    approvalId?: string;
+    /**
+     * Live-test iteration 1 Bug 2: persisted plan title from the
+     * agent's most-recent `exit_plan_mode(title=..., plan=[...])`
+     * call. Kept here so the Control UI side panel + future channel
+     * renderers can ANCHOR on the actual plan name throughout the
+     * lifecycle (planning → submitted → approved → executing →
+     * completed) instead of falling back to a generic "Active plan"
+     * label. Cleared on the next `enter_plan_mode` cycle.
+     *
+     * Pre-`exit_plan_mode` (only `update_plan` has fired): undefined.
+     * The UI shows `(planning)` until a real title arrives.
+     *
+     * Written by `plan-snapshot-persister.ts` on
+     * `agent_approval_event` ingest (where the title is in
+     * `evt.data.title` from the tool result).
+     */
+    title?: string;
+    /**
+     * Live-test iteration 1 Bug 3: parent run id captured from the
+     * `exit_plan_mode` tool call so the gateway-side approval handler
+     * (`sessions-patch.ts`) can look up the parent's
+     * `openSubagentRunIds` and reject `approve` / `edit` actions
+     * while subagents are still in flight. Cleared on the next
+     * `enter_plan_mode` cycle.
+     *
+     * Distinct from `approvalId` (which identifies the approval
+     * request itself for plugin-level routing) — `approvalRunId`
+     * identifies the agent run that owns the in-flight subagent set.
+     */
+    approvalRunId?: string;
+    /**
+     * PR-8 follow-up: most-recent plan snapshot written by `update_plan`.
+     * Persisted here so the Control UI can rebuild the live-plan sidebar
+     * after a hard refresh (in-memory `@state()` is lost otherwise). The
+     * runtime writes via `sessions.patch`; the UI reads on subscription
+     * mount. Deliberately persisted at the SessionEntry layer rather than
+     * in a separate store because it's session-scoped and follows the
+     * session's lifecycle.
+     *
+     * PR-9 Wave B1: optional `acceptanceCriteria` + `verifiedCriteria`
+     * carry the closure-gate state per step (see
+     * `src/agents/tools/update-plan-tool.ts` for the gate semantics).
+     * Both are optional and backwards-compatible.
+     */
+    lastPlanSteps?: Array<{
+      step: string;
+      status: string;
+      activeForm?: string;
+      acceptanceCriteria?: string[];
+      verifiedCriteria?: string[];
+    }>;
+    /** Unix ms timestamp of the last `lastPlanSteps` write. */
+    lastPlanUpdatedAt?: number;
+    /**
+     * PR-9 Wave B3: cron job ids scheduled when this session entered
+     * plan mode, used to nudge the agent to keep working the plan. The
+     * exit-plan-mode handler (and the close-on-complete persister) call
+     * `cron.remove` on each id during cleanup so nudges stop firing
+     * once the plan resolves.
+     */
+    nudgeJobIds?: string[];
+    /**
+     * PR-10 auto-mode: when true, future `exit_plan_mode` submissions
+     * auto-resolve as "approve" without waiting for the user. The
+     * plan-snapshot-persister (gateway/plan-snapshot-persister.ts)
+     * detects this flag and, on receiving a plan approval event, fires
+     * a synthetic resolved-approve through `resolvePlanApproval`.
+     *
+     * Survives plan-mode → normal transitions so the user doesn't have
+     * to re-toggle every plan cycle. Cleared explicitly via
+     * sessions.patch { planApproval: { action: "auto", autoEnabled: false } }
+     * or via the `/plan auto` slash command (PR-11).
+     */
+    autoApprove?: boolean;
+  };
+  /**
+   * PR-11 review fix (Codex P2 #3105311664 — escalation cluster):
+   * timestamp (epoch ms) of the most-recent `approve`/`edit`
+   * transition. Stored at SessionEntry ROOT level (NOT under planMode)
+   * so it SURVIVES the `mode → "normal"` flip — sessions-patch.ts
+   * deletes the entire `planMode` object on close, which would lose
+   * any state stored within it.
+   *
+   * Downstream paths (e.g. `resolveYieldDuringApprovedPlanInstruction`
+   * in `pi-embedded-runner/run.ts`) detect "just approved" within a
+   * grace window by reading this field instead of depending on
+   * `planMode.approval` (cleared on transition).
+   *
+   * Cleared on the next `enter_plan_mode` cycle so a fresh approval
+   * cycle starts from scratch.
+   */
+  recentlyApprovedAt?: number;
+  /**
+   * Live-test iteration 3 D2: marker timestamp set at the FIRST
+   * `sessions.patch { planMode: "plan" }` transition for this
+   * session. Used to gate the one-shot `[PLAN_MODE_INTRO]:` synthetic
+   * injection — the intro fires only when this field is undefined,
+   * then the field is set so subsequent enter_plan_mode calls in the
+   * same session skip the intro (avoiding repeat-noise on every
+   * planning cycle).
+   *
+   * Stored at SessionEntry ROOT (not under `planMode`) so it
+   * SURVIVES planMode deletion on approve/edit. Cleared only on
+   * `/new` (sessions.reset).
+   */
+  planModeIntroDeliveredAt?: number;
+  /**
+   * PR-11 review fix (Codex P1 #3105216364 / #3105247854 / #3105261556 —
+   * escalation cluster): when set, this synthetic user-message text is
+   * prepended to the next agent turn's user input by the runtime, then
+   * cleared. Used by gateway-side handlers to inject signals like
+   * `[QUESTION_ANSWER]: <text>` into the agent's context after a
+   * `sessions.patch { planApproval: { action: "answer" } }` transition.
+   *
+   * Single source of truth for inject-on-next-turn signals — replaces
+   * the prior pattern where each caller (webchat / Telegram / Discord
+   * / Slack `/plan answer` paths) had to manually inject via the
+   * channel's message-send infrastructure (which leaked the synthetic
+   * marker into user-visible chat history).
+   *
+   * Cleared by the runtime on first read.
+   */
+  pendingAgentInjection?: string;
+  /**
+   * Codex P1 review #68939 (2026-04-19): tracks the most recent
+   * `ask_user_question` approvalId so the gateway can validate
+   * incoming `/plan answer` patches against an actual pending
+   * question. Without this, a stale or accidental `/plan answer`
+   * would silently overwrite `pendingAgentInjection` with garbage
+   * (potentially clobbering a freshly-written `[PLAN_DECISION]` /
+   * `[PLAN_COMPLETE]`).
+   *
+   * Lifecycle:
+   * - WRITE: set by `plan-snapshot-persister.ts` when a question
+   *   approval event fires (the runtime intercept in
+   *   `pi-embedded-subscribe.handlers.tools.ts:1760` derives the
+   *   approvalId deterministically from the toolCallId).
+   * - VALIDATE: read by `sessions-patch.ts` in the answer branch —
+   *   the incoming `planApproval.approvalId` must match this field
+   *   exactly. Mismatched IDs (stale clicks, retried sends after a
+   *   newer question landed) get rejected with a friendly error.
+   * - CLEAR: deleted by `sessions-patch.ts` after a successful
+   *   answer is persisted (one question, one answer — re-asking
+   *   requires a fresh `ask_user_question` call).
+   */
+  pendingQuestionApprovalId?: string;
+  /**
+   * Codex P2 review #68939 (2026-04-19): the original options the
+   * agent offered for the most recent `ask_user_question` call.
+   * Persisted alongside `pendingQuestionApprovalId` (same
+   * lifecycle) so the answer branch can validate the incoming
+   * answer text against the offered set when free-text isn't
+   * allowed. Pre-fix, a text-channel user could submit arbitrary
+   * `/plan answer <anything>` and it would be accepted, bypassing
+   * the question contract.
+   */
+  pendingQuestionOptions?: string[];
+  /**
+   * Codex P2 review #68939 (2026-04-19): mirror of the
+   * `allowFreetext` flag the agent set on the most recent
+   * `ask_user_question` call. When true, the answer text bypasses
+   * option-membership validation; when false (default), the
+   * answer must match one of `pendingQuestionOptions` exactly
+   * (case-sensitive — matches how the runtime echoes the choice
+   * back).
+   */
+  pendingQuestionAllowFreetext?: boolean;
   responseUsage?: "on" | "off" | "tokens" | "full";
   providerOverride?: string;
   modelOverride?: string;

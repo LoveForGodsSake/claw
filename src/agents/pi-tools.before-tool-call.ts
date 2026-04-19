@@ -7,6 +7,7 @@ import { PluginApprovalResolutions, type PluginApprovalResolution } from "../plu
 import { createLazyRuntimeSurface } from "../shared/lazy-runtime.js";
 import { isPlainObject } from "../utils.js";
 import { copyChannelAgentToolMeta } from "./channel-tools.js";
+import { checkMutationGate, type PlanMode } from "./plan-mode/index.js";
 import { normalizeToolName } from "./tool-policy.js";
 import type { AnyAgentTool } from "./tools/common.js";
 import { callGatewayTool } from "./tools/gateway.js";
@@ -18,6 +19,30 @@ export type HookContext = {
   sessionId?: string;
   runId?: string;
   loopDetection?: ToolLoopDetectionConfig;
+  /**
+   * Current plan-mode session state (PR-8). When `"plan"`, the runtime
+   * mutation gate (src/agents/plan-mode/mutation-gate.ts) blocks
+   * write/edit/exec/etc. before the plugin hookRunner runs. The runner
+   * (pi-tools.ts) reads `SessionEntry.planMode.mode` once per run-setup
+   * and threads it through here so this hook doesn't have to load the
+   * session store on every tool call.
+   */
+  planMode?: PlanMode;
+  /**
+   * Bug 3+4 fix: live-read accessor for the session's current planMode.
+   * Returns the LATEST mode from the in-memory SessionEntry on every
+   * call (O(1) map lookup, no disk I/O), bypassing the stale
+   * `planMode` snapshot captured at run-start. Used by the mutation
+   * gate below to handle mid-turn approval transitions where the
+   * cached `planMode` is stale (sessions.patch flipped mode → "normal"
+   * but the runtime still has "plan" cached for the rest of the
+   * current run).
+   *
+   * Returning `undefined` is fine — caller falls back to the cached
+   * `planMode` snapshot. Optional so test contexts and unit fixtures
+   * don't have to provide it.
+   */
+  getLatestPlanMode?: () => PlanMode | undefined;
 };
 
 type HookOutcome = { blocked: true; reason: string } | { blocked: false; params: unknown };
@@ -183,6 +208,54 @@ export async function runBeforeToolCallHook(args: {
     }
 
     recordToolCall(sessionState, toolName, params, args.toolCallId, args.ctx.loopDetection);
+  }
+
+  // PR-8: plan-mode mutation gate. Runs AFTER loop detection (loop
+  // detection should still trip on stuck patterns even in plan mode)
+  // and BEFORE the plugin hookRunner (so plugins can't bypass the gate
+  // by handling the call earlier in the pipeline).
+  //
+  // Bug 3+4 + iter-2 Bug A fix: read the LATEST known planMode for
+  // every tool call. `getLatestPlanMode` (wired in
+  // agent-runner-execution.ts) is the live lookup for the latest
+  // mode for this session; `undefined` means there is no live value
+  // available to this call path. When the callback is wired and
+  // returns a value, USE IT — do NOT fall back to the stale cached
+  // snapshot captured at run start. The fallback to
+  // `args.ctx.planMode` is reserved for environments without the
+  // callback (test contexts) or when no live data is available.
+  //
+  // Copilot review #68939 (2026-04-19): the comment used to assert
+  // a "TRUE fresh disk read" — that's the implementation detail of
+  // the current backing store. Restated in terms of CONTRACT
+  // (returns latest known mode; `undefined` means "no live data")
+  // so future re-implementations of the callback (e.g., in-memory
+  // event-driven cache) don't invalidate the doc.
+  //
+  // Iter-2 Bug A root cause was the previous `??` fallback chain:
+  // `getLatestPlanMode() ?? planMode`. A semantic "no live data"
+  // result was treated the same as a concrete mode, so when approval
+  // deleted planMode on disk and the helper returned undefined, the
+  // stale "plan" snapshot kept blocking post-approval mutation
+  // calls. Now the helper returns "normal" on deletion AND the
+  // fallback is an explicit "no live data" branch.
+  const liveMode = args.ctx?.getLatestPlanMode?.();
+  const latestPlanMode = liveMode !== undefined ? liveMode : args.ctx?.planMode;
+  if (latestPlanMode === "plan") {
+    let execCommand: string | undefined;
+    if ((toolName === "exec" || toolName === "bash") && isPlainObject(params)) {
+      const cmd = params.command;
+      if (typeof cmd === "string") {
+        execCommand = cmd;
+      }
+    }
+    const gateResult = checkMutationGate(toolName, latestPlanMode, execCommand);
+    if (gateResult.blocked) {
+      return {
+        blocked: true,
+        reason: gateResult.reason ?? `Tool "${toolName}" is blocked while plan mode is active.`,
+      };
+    }
   }
 
   const hookRunner = getGlobalHookRunner();

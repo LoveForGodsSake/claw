@@ -6,7 +6,16 @@ import {
   resolveDefaultModelForAgent,
   resolveSubagentConfiguredModelSelection,
 } from "../agents/model-selection.js";
+import { resolvePlanApproval } from "../agents/plan-mode/index.js";
+import { logPlanModeDebug } from "../agents/plan-mode/plan-mode-debug-log.js";
 import { normalizeGroupActivation } from "../auto-reply/group-activation.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+
+// Live-test iter-2 Bug C: always-on logger so the approval-side
+// subagent gate decision is visible in the gateway log even when
+// the env-gated plan-mode debug log is OFF. Lets operators verify
+// "did the gate fire?" without flipping the config flag.
+const planApprovalGateLog = createSubsystemLogger("gateway/plan-approval-gate");
 import {
   formatThinkingLevels,
   formatXHighModelHint,
@@ -19,6 +28,7 @@ import {
 } from "../auto-reply/thinking.js";
 import type { SessionEntry } from "../config/sessions.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { getAgentRunContext } from "../infra/agent-events.js";
 import { normalizeExecTarget } from "../infra/exec-approvals.js";
 import {
   isAcpSessionKey,
@@ -40,14 +50,34 @@ import {
   normalizeOptionalString,
 } from "../shared/string-coerce.js";
 import {
+  type ErrorCode,
   ErrorCodes,
   type ErrorShape,
   errorShape,
   type SessionsPatchParams,
 } from "./protocol/index.js";
 
-function invalid(message: string): { ok: false; error: ErrorShape } {
-  return { ok: false, error: errorShape(ErrorCodes.INVALID_REQUEST, message) };
+function invalid(
+  message: string,
+  /**
+   * Live-test iteration 1 Bug 3: optional override for the error code
+   * + details payload. Defaults to `INVALID_REQUEST` (existing
+   * behavior) so callers passing only `message` work unchanged.
+   * Specific failures that the UI treats differently (e.g.
+   * `PLAN_APPROVAL_BLOCKED_BY_SUBAGENTS` triggers a bottom toast)
+   * pass an explicit code so the client can branch on it.
+   */
+  code?: ErrorCode,
+  details?: unknown,
+): { ok: false; error: ErrorShape } {
+  return {
+    ok: false,
+    error: errorShape(
+      code ?? ErrorCodes.INVALID_REQUEST,
+      message,
+      details !== undefined ? { details } : {},
+    ),
+  };
 }
 
 function normalizeExecSecurity(raw: string): "deny" | "allowlist" | "full" | undefined {
@@ -383,6 +413,512 @@ export async function applySessionsPatchToStore(params: {
       }
       next.execNode = trimmed;
     }
+  }
+
+  // PR-8: plan-mode toggle. Wire-format only exposes the literal mode; the
+  // server constructs the full PlanModeSessionState shape on transitions.
+  // Gated on agents.defaults.planMode.enabled (Copilot P1 #67840
+  // r3096735725 — the opt-in contract requires sessions.patch to refuse
+  // arming the gate when the feature is off).
+  if ("planMode" in patch) {
+    const raw = patch.planMode;
+    const planModeEnabled = cfg.agents?.defaults?.planMode?.enabled === true;
+    // Live-test iteration 1 Bug 4: trace state transitions.
+    if (raw !== undefined) {
+      const fromMode = next.planMode?.mode ?? "normal";
+      const toMode = raw === null ? "normal" : raw === "normal" || raw === "plan" ? raw : fromMode;
+      if (fromMode !== toMode) {
+        logPlanModeDebug({
+          kind: "state_transition",
+          sessionKey: storeKey,
+          from: fromMode,
+          to: toMode,
+          trigger: "sessions.patch.planMode",
+        });
+      }
+    }
+    // "normal" / null clears state — always allowed (prevents getting
+    // stranded in plan mode if the operator turns the feature off).
+    if (raw === null || raw === "normal") {
+      // PR-9 Wave B3: capture nudge job ids BEFORE deleting so the
+      // cleanup helper can remove the corresponding crons. Fire-and-
+      // forget — cleanup failures degrade to no-op (the nudges fire
+      // into a normal-mode session and A1's `buildActivePlanNudge`
+      // returns null).
+      const previousNudgeIds = next.planMode?.nudgeJobIds;
+      if (previousNudgeIds && previousNudgeIds.length > 0) {
+        const ids = [...previousNudgeIds];
+        void (async () => {
+          try {
+            const { cleanupPlanNudges } = await import("../agents/plan-mode/plan-nudge-crons.js");
+            await cleanupPlanNudges({ jobIds: ids });
+          } catch {
+            /* best-effort */
+          }
+        })();
+      }
+      // PR-11 review fix (Codex P2 #3105134664): preserve
+      // `lastPlanSteps` and `autoApprove` across the planMode→normal
+      // transition. Pre-fix, /plan off (and any other normal-mode
+      // toggle) erased the persisted plan snapshot — losing the
+      // sidebar-recovery + audit trail. Operators expected to be able
+      // to re-read the prior plan after toggling back to normal.
+      const preservedPlanSteps = next.planMode?.lastPlanSteps;
+      const preservedAutoApprove = next.planMode?.autoApprove === true;
+      if (preservedPlanSteps?.length || preservedAutoApprove) {
+        next.planMode = {
+          mode: "normal",
+          approval: "none",
+          rejectionCount: 0,
+          updatedAt: now,
+          ...(preservedAutoApprove ? { autoApprove: true } : {}),
+          ...(preservedPlanSteps?.length ? { lastPlanSteps: preservedPlanSteps } : {}),
+        };
+      } else {
+        delete next.planMode;
+      }
+    } else if (raw === "plan") {
+      if (!planModeEnabled) {
+        return invalid(
+          "plan mode is disabled — set `agents.defaults.planMode.enabled: true` to enable",
+        );
+      }
+      const planNow = Date.now();
+      if (next.planMode?.mode === "plan") {
+        // Already in plan mode — refresh updatedAt but preserve approval state.
+        next.planMode = { ...next.planMode, updatedAt: planNow };
+      } else {
+        // Fresh entry: clear any stale rejection history, reset to a clean
+        // pending-nothing state. The agent calls exit_plan_mode to actually
+        // submit a plan for approval; until then approval is "none".
+        //
+        // PR-10 auto-mode: if the user pre-armed auto-approve via
+        // `/plan auto on` BEFORE entering plan mode, we materialized a
+        // `mode: "normal"` placeholder entry with `autoApprove: true`.
+        // Carry that flag forward into the fresh plan-mode entry so the
+        // very first plan submission auto-approves as the user expects.
+        // Without this, `/plan auto on` then `/plan on` silently loses
+        // the flag (user-visible bug — review M3).
+        const carryAutoApprove = next.planMode?.autoApprove === true;
+        // Iter-3 D2: first-time intro injection. If this session has
+        // never seen plan mode before (no `planModeIntroDeliveredAt`
+        // marker), write a `[PLAN_MODE_INTRO]:` synthetic message via
+        // `pendingAgentInjection` so the agent's NEXT turn opens with
+        // a quick lifecycle overview + pointer to /plan self-test.
+        // One-shot semantic: marker survives planMode delete on
+        // approve/edit so subsequent enter_plan_mode calls in the
+        // same session skip the intro.
+        const isFirstPlanModeEntry = next.planModeIntroDeliveredAt === undefined;
+        if (isFirstPlanModeEntry) {
+          next.planModeIntroDeliveredAt = planNow;
+          // Don't overwrite an existing pendingAgentInjection (e.g. a
+          // simultaneous [QUESTION_ANSWER]: from a prior turn). Append
+          // intro to it so both signals reach the agent's next turn.
+          const introLines = [
+            "[PLAN_MODE_INTRO]: Plan mode is now active for the first time on this session. Quick lifecycle:",
+            "  1. Investigate read-only (read, grep, web_search, lcm_*); track progress with update_plan.",
+            "  2. When ready, call exit_plan_mode(title=..., plan=[...]) to propose. STOP after that tool call — no chat text in the same turn.",
+            "  3. Wait for the user's Approve/Edit/Reject decision (arrives as [PLAN_DECISION]: ... in your next turn).",
+            "  4. After approval, mutating tools (write, edit, exec, bash) UNLOCK; execute the plan. Use update_plan to mark steps completed.",
+            "Hard rules: do NOT post chat after exit_plan_mode in the same turn; wait for ALL spawned subagents BEFORE exit_plan_mode; update_plan does NOT submit (only exit_plan_mode does).",
+            "Full reference: see the bootstrap-injected plan-mode reference card above (state diagram + tag taxonomy + slash commands + debugging tips). Run `/plan self-test` to verify your local install end-to-end.",
+          ].join("\n");
+          next.pendingAgentInjection =
+            next.pendingAgentInjection !== undefined
+              ? `${next.pendingAgentInjection}\n\n${introLines}`
+              : introLines;
+        }
+        next.planMode = {
+          mode: "plan",
+          approval: "none",
+          enteredAt: planNow,
+          updatedAt: planNow,
+          rejectionCount: 0,
+          ...(carryAutoApprove ? { autoApprove: true } : {}),
+        };
+      }
+    } else if (raw !== undefined) {
+      return invalid('invalid planMode (use "plan"|"normal" or null)');
+    }
+  }
+
+  // PR-8 follow-up: resolve a pending plan approval. The mode-toggle
+  // pathway above handles user-driven enter/exit; this handles the
+  // user clicking Approve/Reject/Edit on an approval card emitted by
+  // `exit_plan_mode`. Goes through `resolvePlanApproval` from #67538
+  // for the state-machine semantics (rejection cycle counter, terminal-
+  // state guards, approvalId mismatch as no-op, etc.).
+  if ("planApproval" in patch && patch.planApproval !== undefined) {
+    const planModeEnabled = cfg.agents?.defaults?.planMode?.enabled === true;
+    if (!planModeEnabled) {
+      return invalid(
+        "plan mode is disabled — set `agents.defaults.planMode.enabled: true` to enable",
+      );
+    }
+    const action = patch.planApproval.action;
+    // PR-10 ask_user_question: "answer" routes through the runtime as
+    // a synthetic user message tagged [QUESTION_ANSWER]. It does NOT
+    // transition planMode or use the resolvePlanApproval state machine.
+    // Handled in the runtime (next-turn injection), not here — server
+    // accepts the patch and lets the client know it's been recorded.
+    if (action === "answer") {
+      const answer = normalizeOptionalString(patch.planApproval.answer) || undefined;
+      if (!answer) {
+        return invalid('planApproval action="answer" requires `answer` text');
+      }
+      // Codex P1 review #68939 (2026-04-19): require an `approvalId`
+      // and validate it against `next.pendingQuestionApprovalId`
+      // (written by `plan-snapshot-persister.ts` when a question
+      // approval event fires). Pre-fix, the answer branch only
+      // checked for non-empty text — a stale or accidental
+      // `/plan answer` could overwrite `pendingAgentInjection`
+      // (potentially clobbering a freshly-written `[PLAN_DECISION]`
+      // / `[PLAN_COMPLETE]`). With this guard, only an answer that
+      // matches the most recent `ask_user_question` approvalId is
+      // accepted; mismatched/missing IDs return a friendly error.
+      const incomingApprovalId =
+        normalizeOptionalString(patch.planApproval.approvalId) || undefined;
+      const pendingQuestionApprovalId = next.pendingQuestionApprovalId;
+      if (!pendingQuestionApprovalId) {
+        return invalid(
+          'planApproval action="answer" rejected: no pending ask_user_question for this session',
+        );
+      }
+      if (!incomingApprovalId) {
+        return invalid(
+          'planApproval action="answer" requires `approvalId` (the value emitted with the corresponding ask_user_question approval event)',
+        );
+      }
+      if (incomingApprovalId !== pendingQuestionApprovalId) {
+        return invalid(
+          `planApproval action="answer" rejected: approvalId mismatch (a newer or different question is pending)`,
+        );
+      }
+      // Codex P2 review #68939 (2026-04-19): when the agent offered
+      // a fixed option set with `allowFreetext: false`, the answer
+      // text MUST match one of those options exactly. Pre-fix, a
+      // text-channel user could submit `/plan answer <arbitrary>`
+      // bypassing the question contract and steering the next
+      // agent turn with unintended free-text. The persister stores
+      // the original options + allowFreetext alongside the
+      // approvalId so we can enforce membership here.
+      const allowFreetext = next.pendingQuestionAllowFreetext === true;
+      if (!allowFreetext) {
+        const offeredOptions = next.pendingQuestionOptions ?? [];
+        if (offeredOptions.length > 0 && !offeredOptions.includes(answer)) {
+          return invalid(
+            `planApproval action="answer" rejected: answer "${answer}" not in offered options [${offeredOptions
+              .map((o) => `"${o}"`)
+              .join(
+                ", ",
+              )}] (the agent disabled free-text for this question — pick one of the offered options exactly)`,
+          );
+        }
+      }
+      // PR-11 review fix (Codex P1 cluster #3105216364 / #3105247854 /
+      // #3105261556): persist the synthetic `[QUESTION_ANSWER]: <text>`
+      // injection on the SessionEntry so the runtime sees it on the
+      // NEXT agent turn (regardless of which channel the
+      // `/plan answer` came from). Single source of truth — replaces
+      // the per-caller "inject via channel send" pattern that leaked
+      // the marker into user-visible chat history.
+      //
+      // The `[QUESTION_ANSWER]:` marker (with COLON) matches the
+      // canonical format documented in
+      // `src/agents/tool-description-presets.ts` and used by the
+      // webchat path at `ui/src/ui/app.ts:1118`.
+      //
+      // Mention-neutralize the answer before storing so an answer
+      // containing `@channel`/`@here`/`@everyone` can't ping the
+      // delivery channel when the synthetic message later renders.
+      const safeAnswer = answer
+        .replace(/@(channel|here|everyone)\b/gi, "@\u{FE6B}$1")
+        .replace(/<@/g, "<\u{200B}@");
+      next.pendingAgentInjection = `[QUESTION_ANSWER]: ${safeAnswer}`;
+      // Clear the pending-question markers — one question, one
+      // answer. A re-ask requires a fresh `ask_user_question` call
+      // which will re-populate the trio.
+      delete next.pendingQuestionApprovalId;
+      delete next.pendingQuestionOptions;
+      delete next.pendingQuestionAllowFreetext;
+    } else if (action === "auto") {
+      // PR-10 auto-mode toggle. Sets the session's autoApprove flag
+      // without resolving any specific approval. When enabled, future
+      // exit_plan_mode submissions auto-resolve as "approve" via the
+      // autoApproveIfEnabled branch in
+      // src/agents/pi-embedded-subscribe.handlers.tools.ts.
+      //
+      // PR-10 deep-dive review: require an explicit `autoEnabled`
+      // boolean. A malformed patch (`{action:"auto"}` with the field
+      // omitted) was previously coerced to `false` via
+      // `=== true`, silently disabling auto-approve. That's a
+      // surprising no-op; reject the patch instead so the client sees
+      // a clear validation error.
+      if (typeof patch.planApproval.autoEnabled !== "boolean") {
+        return invalid('planApproval action="auto" requires `autoEnabled: boolean`');
+      }
+      const autoEnabled = patch.planApproval.autoEnabled;
+      if (!next.planMode) {
+        // No active plan-mode session — toggle is meaningful only when
+        // plan mode is armed. Allow the toggle to be set in advance so
+        // the next enter_plan_mode picks it up.
+        next.planMode = {
+          mode: "normal",
+          approval: "none",
+          rejectionCount: 0,
+          updatedAt: now,
+          autoApprove: autoEnabled,
+        };
+      } else {
+        next.planMode = {
+          ...next.planMode,
+          autoApprove: autoEnabled,
+          updatedAt: now,
+        };
+      }
+    } else {
+      // Existing approve/reject/edit path.
+      if (!next.planMode) {
+        return invalid("planApproval requires an active plan-mode session");
+      }
+      // PR-11 review fix (Copilot #3104741699): require a pending
+      // approval before allowing approve/edit/reject. Pre-fix the
+      // server accepted these actions even when planMode.approval was
+      // "none" (e.g. session in plan mode but no plan submitted yet),
+      // letting any client patch transition the session out of plan
+      // mode without an actual approval round-trip.
+      if (next.planMode.approval !== "pending") {
+        return invalid(
+          `planApproval action="${action}" requires a pending approval (current state: ${next.planMode.approval}); call exit_plan_mode first`,
+        );
+      }
+      // Live-test iteration 1 Bug 3: approval-side subagent gate. The
+      // tool-side gate at `exit-plan-mode-tool.ts:230` blocks the
+      // submission when subagents are in flight at submission time,
+      // but a NEW subagent spawned during the user's approval window
+      // bypasses that check entirely — the agent's plan would proceed
+      // with subagents still mid-flight, leading to mutations against
+      // partial subagent results.
+      //
+      // Gate: when `approve` or `edit` is requested, look up the parent
+      // run's ctx via `getAgentRunContext(approvalRunId)` and reject
+      // if any subagents are still open. `reject` is NOT gated — the
+      // user can reject regardless of subagent state (negative
+      // feedback should always be accepted). The runId is captured by
+      // the plan-snapshot-persister at exit_plan_mode time and
+      // persisted on `planMode.approvalRunId`.
+      if (action === "approve" || action === "edit") {
+        const approvalRunId = (next.planMode as { approvalRunId?: string }).approvalRunId;
+        if (approvalRunId) {
+          const parentCtx = getAgentRunContext(approvalRunId);
+          const open = parentCtx?.openSubagentRunIds;
+          // Live-test iter-2 Bug C: always-on diagnostic of the gate
+          // decision. Lets operators verify the gate fired without
+          // having the env-gated plan-mode debug log on.
+          planApprovalGateLog.info(
+            `gate decision: action=${action} sessionKey=${storeKey} approvalRunId=${approvalRunId} openSubagents=${open?.size ?? 0} result=${open && open.size > 0 ? "blocked" : "allowed"}`,
+          );
+          if (open && open.size > 0) {
+            // Live-test iteration 1 Bug 4: also emit the structured
+            // plan-mode debug event so debug tail can correlate UI
+            // toast firings with server gate decisions.
+            logPlanModeDebug({
+              kind: "approval_event",
+              sessionKey: storeKey,
+              action,
+              openSubagentCount: open.size,
+              result: "rejected_by_subagent_gate",
+            });
+            const ids = [...open].slice(0, 5).join(", ");
+            const more = open.size > 5 ? ` and ${open.size - 5} more` : "";
+            return invalid(
+              `Cannot ${action} plan: ${open.size} subagent(s) you spawned during this ` +
+                `plan-mode cycle are still running (${ids}${more}). Wait for their ` +
+                `results to return before approving so the agent can incorporate them ` +
+                `before executing.`,
+              "PLAN_APPROVAL_BLOCKED_BY_SUBAGENTS",
+              { openSubagentRunIds: [...open] },
+            );
+          }
+        } else {
+          // Diagnostic: gate can't fire because approvalRunId wasn't
+          // persisted (Bug 2 wiring failure or legacy session). Log
+          // so we know the gate is silently disabled for this approval.
+          planApprovalGateLog.warn(
+            `gate disabled: action=${action} sessionKey=${storeKey} reason=approvalRunId-not-persisted (Bug 2 wiring may be missing for this session — plans submitted before iter-1 fix landed have no approvalRunId)`,
+          );
+        }
+      }
+      // Copilot review #68939 (2026-04-19): post-discriminated-union
+      // refactor — `feedback` is now only available on the "reject"
+      // variant; explicit narrow before accessing. The other actions
+      // (approve, edit) reach this branch with no feedback field, so
+      // the conditional read is correct rather than just type-tickling.
+      const feedback =
+        action === "reject"
+          ? normalizeOptionalString(patch.planApproval.feedback) || undefined
+          : undefined;
+      const expectedApprovalId =
+        normalizeOptionalString(patch.planApproval.approvalId) || undefined;
+      const resolved = resolvePlanApproval(next.planMode, action, feedback, expectedApprovalId);
+      // resolvePlanApproval returns the same reference when the action is
+      // a no-op (stale approvalId, terminal-state guard, etc.). Detecting
+      // this lets the client distinguish "applied" from "ignored" without
+      // querying the resulting state shape.
+      if (resolved === next.planMode) {
+        return invalid(
+          "planApproval ignored: stale approvalId or session is in a terminal approval state",
+        );
+      }
+      next.planMode = { ...resolved, updatedAt: now };
+      // PR-11 review fix (Codex P2 #3105311664 — escalation cluster):
+      // stamp `recentlyApprovedAt` at SessionEntry ROOT on the
+      // approve/edit transitions. This field SURVIVES the `planMode`
+      // deletion below (mode → "normal" clears planMode entirely),
+      // so downstream paths like
+      // `resolveYieldDuringApprovedPlanInstruction` can detect
+      // "just approved" within a grace window without depending on
+      // `planMode.approval` (which is reset/cleared on transition).
+      //
+      // PR-11 review fix (Codex P1 #3105356737 / #3105389082): also
+      // persist a `[PLAN_DECISION]: approved` synthetic-message
+      // injection on the SessionEntry so the runtime sees it on the
+      // NEXT agent turn — this is the same mechanism used for
+      // `[QUESTION_ANSWER]:` (action="answer"). Single source of
+      // truth: any caller of `sessions.patch { planApproval: action }`
+      // gets the injection automatically without per-channel wiring.
+      // Webchat continues to work via the existing direct injection
+      // path; non-web channels (Telegram /plan accept etc.) get the
+      // injection via this gateway-side path once PR-15 wires the
+      // runtime consumer.
+      if (action === "approve" || action === "edit") {
+        next.recentlyApprovedAt = now;
+        const decisionLabel = action === "approve" ? "approved" : "edited";
+        next.pendingAgentInjection = `[PLAN_DECISION]: ${decisionLabel}`;
+        // Live-test iteration 1 Bug 4: log the successful approval +
+        // synthetic injection write. Pair-up with the rejection log
+        // above so debug tail shows the full approval lifecycle.
+        logPlanModeDebug({
+          kind: "approval_event",
+          sessionKey: storeKey,
+          action,
+          openSubagentCount: 0,
+          result: "accepted",
+        });
+        logPlanModeDebug({
+          kind: "synthetic_injection",
+          sessionKey: storeKey,
+          tag: "[PLAN_DECISION]",
+          preview: decisionLabel,
+        });
+      } else if (action === "reject") {
+        // On reject, agent stays in plan mode and revises.
+        const safeFeedback = (feedback ?? "")
+          .replace(/@(channel|here|everyone)\b/gi, "@\u{FE6B}$1")
+          .replace(/<@/g, "<\u{200B}@");
+        next.pendingAgentInjection = safeFeedback
+          ? `[PLAN_DECISION]: rejected\nfeedback: ${safeFeedback}`
+          : `[PLAN_DECISION]: rejected`;
+      }
+      // Approve / edit transition the mode to "normal" — the approval
+      // resolution unlocks mutations. Clear the per-session planMode entry
+      // so subsequent reads see no active plan state (matches the
+      // sessions.patch { planMode: "normal" } semantics).
+      if (next.planMode.mode === "normal") {
+        // PR-12 Bug A1: clean up scheduled nudge crons on EVERY
+        // plan-mode close path (was previously only fired in the
+        // `raw === "normal"` branch above). Without this, every
+        // approve/reject/edit cycle leaks 3 wake-up crons that fire
+        // hours later as orphaned nudges interrupting unrelated work.
+        // Capture the ids BEFORE we rewrite/delete the entry.
+        const previousNudgeIds = next.planMode.nudgeJobIds;
+        if (previousNudgeIds && previousNudgeIds.length > 0) {
+          const ids = [...previousNudgeIds];
+          void (async () => {
+            try {
+              const { cleanupPlanNudges } = await import("../agents/plan-mode/plan-nudge-crons.js");
+              await cleanupPlanNudges({ jobIds: ids });
+            } catch {
+              /* best-effort */
+            }
+          })();
+        }
+        // PR-10 auto-mode: preserve `autoApprove` flag across the close
+        // so the next enter_plan_mode keeps the toggle. Without this
+        // the user would have to re-toggle every plan cycle.
+        //
+        // Codex P2 review #68939 (2026-04-19): also preserve
+        // `lastPlanSteps` and `title` across the autoApprove close.
+        // Pre-fix, approving with autoApprove ON dropped the stored
+        // plan snapshot, so the live-plan sidebar would empty out the
+        // moment the auto-approval landed even though the agent was
+        // still mid-execution against those steps. Mirror the manual
+        // `/plan off` path's "do not clear lastPlanSteps" semantics
+        // (per the comment block 30 lines below); only an explicit
+        // /new (sessions.reset) drops the snapshot.
+        const preservedAutoApprove = next.planMode.autoApprove;
+        if (preservedAutoApprove) {
+          const preservedLastPlanSteps = next.planMode.lastPlanSteps;
+          const preservedTitle = next.planMode.title;
+          next.planMode = {
+            mode: "normal",
+            approval: "none",
+            rejectionCount: 0,
+            updatedAt: now,
+            autoApprove: true,
+            ...(preservedLastPlanSteps !== undefined
+              ? { lastPlanSteps: preservedLastPlanSteps }
+              : {}),
+            ...(preservedTitle !== undefined ? { title: preservedTitle } : {}),
+            // Note: `nudgeJobIds` is NOT carried forward — they were
+            // just cancelled above. The next enter_plan_mode will
+            // schedule a fresh batch.
+          };
+        } else {
+          delete next.planMode;
+        }
+      }
+    }
+  }
+
+  // PR-8 follow-up: persist live plan-step snapshot from the runtime.
+  // Written by `update_plan` after each call so the Control UI can
+  // rebuild the live-plan sidebar after a hard refresh. Independent of
+  // planMode/planApproval — the runtime may write `lastPlanSteps` in a
+  // patch that doesn't touch either of those fields.
+  //
+  // We DO NOT clear `lastPlanSteps` when planMode is set to "normal" —
+  // the user may want to view the prior plan even after toggling out
+  // of plan mode. Only `/new` (sessions.reset) drops it.
+  if ("lastPlanSteps" in patch && patch.lastPlanSteps !== undefined) {
+    if (!Array.isArray(patch.lastPlanSteps)) {
+      return invalid("lastPlanSteps must be an array");
+    }
+    if (!next.planMode) {
+      // Materialize a minimal planMode entry so the snapshot has a home.
+      // Keeps the schema invariant ("lastPlanSteps lives under planMode")
+      // while supporting runtime writes that arrive before any explicit
+      // planMode toggle (e.g., the agent calls update_plan in normal
+      // mode — we still want the sidebar to render it).
+      next.planMode = {
+        mode: "normal",
+        approval: "none",
+        rejectionCount: 0,
+        updatedAt: now,
+      };
+    }
+    next.planMode = {
+      ...next.planMode,
+      lastPlanSteps: patch.lastPlanSteps.map((s) => ({
+        step: s.step,
+        status: s.status,
+        ...(s.activeForm !== undefined ? { activeForm: s.activeForm } : {}),
+        // PR-9 Wave B1 — persist optional closure-gate fields per step.
+        ...(s.acceptanceCriteria !== undefined ? { acceptanceCriteria: s.acceptanceCriteria } : {}),
+        ...(s.verifiedCriteria !== undefined ? { verifiedCriteria: s.verifiedCriteria } : {}),
+      })),
+      lastPlanUpdatedAt: now,
+    };
   }
 
   if ("model" in patch) {
