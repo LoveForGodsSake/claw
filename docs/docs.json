@@ -1072,7 +1072,15 @@
                   "concepts/soul",
                   "concepts/oauth",
                   "start/bootstrapping",
-                  "concepts/experimental-features"
+                  "concepts/experimental-features",
+                  {
+                    "group": "Lab",
+                    "pages": [
+                      "concepts/lab",
+                      "concepts/lab-custom-overrides",
+                      "concepts/lab-gpt54-tuning"
+                    ]
+                  }
                 ]
               },
               {

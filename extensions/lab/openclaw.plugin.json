@@ -1,0 +1,28 @@
+{
+  "id": "lab",
+  "name": "Lab",
+  "description": "Bundled incubation space for core-owned experimental agent behavior.",
+  "enabledByDefault": true,
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "modelOverrides": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      }
+    }
+  },
+  "uiHints": {
+    "modelOverrides.enabled": {
+      "label": "Model Overrides",
+      "help": "Enable model-specific AGENTS.md Lab addenda from .openclaw/lab/overrides/<model-id>/AGENTS.md."
+    }
+  }
+}
