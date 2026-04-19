@@ -52,6 +52,11 @@ const packageManifestContractTests: PackageManifestContractParams[] = [
   { pluginId: "nostr", minHostVersionBaseline: "2026.3.22" },
   { pluginId: "openshell", pluginLocalRuntimeDeps: ["openshell"] },
   {
+    pluginId: "qqbot",
+    mirroredRootRuntimeDeps: ["mpg123-decoder", "silk-wasm", "ws"],
+    minHostVersionBaseline: "2026.3.22",
+  },
+  {
     pluginId: "slack",
     mirroredRootRuntimeDeps: ["@slack/bolt", "@slack/web-api", "https-proxy-agent"],
   },
