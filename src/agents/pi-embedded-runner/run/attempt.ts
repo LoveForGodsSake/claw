@@ -688,7 +688,7 @@ export async function runEmbeddedAttempt(
       senderIsOwner: params.senderIsOwner,
       warn: (message) => log.warn(message),
     });
-    const effectiveTools = [...tools, ...filteredBundledTools];
+    let effectiveTools = [...tools, ...filteredBundledTools];
     const allowedToolNames = collectAllowedToolNames({
       tools: effectiveTools,
       clientTools,
@@ -1833,6 +1833,9 @@ export async function runEmbeddedAttempt(
         const hookResult = await resolvePromptBuildHookResult({
           prompt: params.prompt,
           messages: activeSession.messages,
+          // Use effectiveTools (includes bundled MCP/LSP tools) so plugins
+          // see the complete tool surface when making classification decisions.
+          availableTools: effectiveTools.map((tool) => tool.name),
           hookCtx,
           hookRunner,
           legacyBeforeAgentStartResult: params.legacyBeforeAgentStartResult,
@@ -1866,6 +1869,22 @@ export async function runEmbeddedAttempt(
             systemPromptText = prependedOrAppendedSystemPrompt;
             log.debug(
               `hooks: applied prependSystemContext/appendSystemContext (${prependSystemLen}+${appendSystemLen} chars)`,
+            );
+          }
+
+          // Apply toolsAllow from the full before_prompt_build hook to narrow the tool surface.
+          // This is the load-bearing call for dynamic tool resolution — plugins have access to
+          // availableTools here and can make informed classification decisions.
+          if (hookResult?.toolsAllow && hookResult.toolsAllow.length > 0) {
+            const originalLength = effectiveTools.length;
+            const allowSet = new Set(hookResult.toolsAllow);
+            effectiveTools = effectiveTools.filter((t) => allowSet.has(t.name));
+            // Update the session's active tools so the model actually sees the
+            // narrowed set. Without this, the session retains the full tool list
+            // captured at createAgentSession time and the filtering is a no-op.
+            activeSession.setActiveToolsByName(hookResult.toolsAllow);
+            log.debug(
+              `hooks: toolsAllow narrowed tools ${originalLength} → ${effectiveTools.length} (session tools updated)`,
             );
           }
         }
