@@ -1019,7 +1019,32 @@ export async function spawnAcpDirect(
     requester: requesterState,
   });
 
-  const sessionKey = `agent:${targetAgentId}:acp:${crypto.randomUUID()}`;
+  let sessionKey: string | undefined;
+  let wasResolved = false;
+  if (params.label && spawnMode === "session") {
+    try {
+      const resolved = await callGateway({
+        method: "sessions.resolve",
+        params: { label: params.label, agentId: targetAgentId },
+        timeoutMs: 5000,
+      });
+      const resolvedKey = typeof resolved?.key === "string" ? resolved.key : undefined;
+      if (resolved?.ok && resolvedKey) {
+        const storePath = resolveStorePath(cfg.session?.store, { agentId: targetAgentId });
+        const store = loadSessionStore(storePath);
+        const entry = store[resolvedKey] as SessionEntry | undefined;
+        if (entry && (!entry.acp?.mode || entry.acp.mode === "persistent")) {
+          sessionKey = resolvedKey;
+          wasResolved = true;
+        }
+      }
+    } catch {
+      // resolve failure → fall through to new UUID
+    }
+  }
+  if (!sessionKey) {
+    sessionKey = `agent:${targetAgentId}:acp:${crypto.randomUUID()}`;
+  }
   const runtimeMode = resolveAcpSessionMode(spawnMode);
   const resolvedCwd = resolveSpawnedWorkspaceInheritance({
     config: cfg,
@@ -1069,12 +1094,31 @@ export async function spawnAcpDirect(
       method: "sessions.patch",
       params: {
         key: sessionKey,
-        spawnedBy: requesterInternalKey,
+        ...(wasResolved ? {} : { spawnedBy: requesterInternalKey }),
         ...(params.label ? { label: params.label } : {}),
       },
       timeoutMs: 10_000,
     });
     sessionCreated = true;
+    // Re-validate wasResolved: if the session was deleted between resolve and
+    // patch, sessions.patch recreates a fresh entry. Detect this by re-reading
+    // the store and checking for the persistent mode marker. Without this,
+    // cleanup would skip deletion for a session that is actually new.
+    if (wasResolved) {
+      const storePath = resolveStorePath(cfg.session?.store, { agentId: targetAgentId });
+      const store = loadSessionStore(storePath);
+      const entry = store[sessionKey] as SessionEntry | undefined;
+      if (!entry || (entry.acp?.mode && entry.acp.mode !== "persistent")) {
+        wasResolved = false;
+        // Backfill spawnedBy: the initial patch omitted it because
+        // wasResolved was true, but the session was actually recreated.
+        await callGateway({
+          method: "sessions.patch",
+          params: { key: sessionKey, spawnedBy: requesterInternalKey },
+          timeoutMs: 5_000,
+        });
+      }
+    }
     const initializedSession = await initializeAcpSpawnRuntime({
       cfg,
       sessionKey,
@@ -1099,9 +1143,10 @@ export async function spawnAcpDirect(
     await cleanupFailedAcpSpawn({
       cfg,
       sessionKey,
-      shouldDeleteSession: sessionCreated,
-      deleteTranscript: true,
+      shouldDeleteSession: sessionCreated && !wasResolved,
+      deleteTranscript: !wasResolved,
       runtimeCloseHandle: initializedRuntime,
+      preserveExistingSession: wasResolved,
     });
     return createAcpSpawnFailure({
       status: "error",
@@ -1177,8 +1222,9 @@ export async function spawnAcpDirect(
     await cleanupFailedAcpSpawn({
       cfg,
       sessionKey,
-      shouldDeleteSession: true,
-      deleteTranscript: true,
+      shouldDeleteSession: !wasResolved,
+      deleteTranscript: !wasResolved,
+      preserveExistingSession: wasResolved,
     });
     return createAcpSpawnFailure({
       status: "error",
