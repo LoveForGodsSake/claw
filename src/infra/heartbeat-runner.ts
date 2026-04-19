@@ -507,6 +507,8 @@ type HeartbeatPreflight = HeartbeatReasonFlags & {
   skipReason?: HeartbeatSkipReason;
   tasks?: HeartbeatTask[];
   heartbeatFileContent?: string;
+  baseSessionEvents?: ReturnType<typeof peekSystemEventEntries>;
+  sessionKeyForEvents: string;
 };
 
 function resolveHeartbeatReasonFlags(reason?: string): HeartbeatReasonFlags {
@@ -532,33 +534,48 @@ async function resolveHeartbeatPreflight(params: {
     params.heartbeat,
     params.forcedSessionKey,
   );
-  const pendingEventEntries = peekSystemEventEntries(session.sessionKey);
-  const turnSourceDeliveryContext = resolveSystemEventDeliveryContext(pendingEventEntries);
-  const hasTaggedCronEvents = pendingEventEntries.some((event) =>
-    event.contextKey?.startsWith("cron:"),
-  );
-  // Wake-triggered runs should only inspect pending events when preflight peeks
-  // the same queue that the run itself will execute/drain.
-  const shouldInspectWakePendingEvents = (() => {
-    if (!reasonFlags.isWakeReason) {
-      return false;
-    }
-    if (params.heartbeat?.isolatedSession !== true) {
-      return true;
-    }
-    const configuredSession = resolveHeartbeatSession(params.cfg, params.agentId, params.heartbeat);
+
+  // When isolated sessions are enabled, peek events from the isolated session key instead
+  // of the base session key to ensure proper event isolation
+  const preflightIsolatedSession = params.heartbeat?.isolatedSession === true;
+  let sessionKeyForEvents = session.sessionKey;
+  if (preflightIsolatedSession && !params.forcedSessionKey) {
+    // Create the isolated session key using the same logic as the execution phase
     const { isolatedSessionKey } = resolveIsolatedHeartbeatSessionKey({
       sessionKey: session.sessionKey,
-      configuredSessionKey: configuredSession.sessionKey,
+      configuredSessionKey: session.sessionKey,
       sessionEntry: session.entry,
     });
-    return isolatedSessionKey === session.sessionKey;
-  })();
+    sessionKeyForEvents = isolatedSessionKey;
+  }
+
+  const pendingEventEntries = peekSystemEventEntries(sessionKeyForEvents);
+  // For cron events, always check the base session even when isolated sessions are enabled
+  // because cron events should be visible across session boundaries
+  const baseSessionEvents = preflightIsolatedSession
+    ? peekSystemEventEntries(session.sessionKey)
+    : [];
+  const hasTaggedCronEvents = (
+    preflightIsolatedSession ? baseSessionEvents : pendingEventEntries
+  ).some((event) => event.contextKey?.startsWith("cron:"));
+  // Merge events for inspection: isolated session events + base session cron events
+  const allPendingEventEntries = preflightIsolatedSession
+    ? [
+        ...pendingEventEntries,
+        ...baseSessionEvents.filter((event) => event.contextKey?.startsWith("cron:")),
+      ]
+    : pendingEventEntries;
+  const turnSourceDeliveryContext = resolveSystemEventDeliveryContext(allPendingEventEntries);
+  const hasWakeRequestedEvents = pendingEventEntries.some((event) => event.wakeRequested);
+  // For isolated heartbeat sessions, exclude wake events from base-session inspection
+  // because isolated sessions run on `:heartbeat` keys and cannot drain base-session events
+  const useIsolatedSession = params.heartbeat?.isolatedSession === true;
+  const canConsumeWakeEvents = !useIsolatedSession && hasWakeRequestedEvents;
   const shouldInspectPendingEvents =
     reasonFlags.isExecEventReason ||
     reasonFlags.isCronEventReason ||
-    shouldInspectWakePendingEvents ||
-    hasTaggedCronEvents;
+    hasTaggedCronEvents ||
+    reasonFlags.isWakeReason;
   const shouldBypassFileGates =
     reasonFlags.isExecEventReason ||
     reasonFlags.isCronEventReason ||
@@ -567,10 +584,12 @@ async function resolveHeartbeatPreflight(params: {
   const basePreflight = {
     ...reasonFlags,
     session,
-    pendingEventEntries,
+    pendingEventEntries: allPendingEventEntries,
     turnSourceDeliveryContext,
     hasTaggedCronEvents,
     shouldInspectPendingEvents,
+    baseSessionEvents: preflightIsolatedSession ? baseSessionEvents : undefined,
+    sessionKeyForEvents,
   } satisfies Omit<HeartbeatPreflight, "skipReason">;
 
   if (shouldBypassFileGates) {
@@ -583,7 +602,11 @@ async function resolveHeartbeatPreflight(params: {
   try {
     heartbeatFileContent = await fs.readFile(heartbeatFilePath, "utf-8");
     const tasks = parseHeartbeatTasks(heartbeatFileContent);
-    if (isHeartbeatContentEffectivelyEmpty(heartbeatFileContent) && tasks.length === 0) {
+    if (
+      isHeartbeatContentEffectivelyEmpty(heartbeatFileContent) &&
+      tasks.length === 0 &&
+      !canConsumeWakeEvents
+    ) {
       return {
         ...basePreflight,
         skipReason: "empty-heartbeat-file",
@@ -602,12 +625,21 @@ async function resolveHeartbeatPreflight(params: {
       // Missing HEARTBEAT.md is intentional in some setups (for example, when
       // heartbeat instructions live outside the file), so keep the run active.
       // The heartbeat prompt already says "if it exists".
-      return basePreflight;
+      // When consuming wake events, always proceed even without a heartbeat file.
+      return {
+        ...basePreflight,
+        tasks: [],
+        heartbeatFileContent: undefined,
+      };
     }
     // For other read errors, proceed with heartbeat as before.
   }
 
-  return basePreflight;
+  return {
+    ...basePreflight,
+    tasks: [],
+    heartbeatFileContent,
+  };
 }
 
 type HeartbeatPromptResolution = {
@@ -938,7 +970,30 @@ export async function runHeartbeatOnce(opts: {
     if (!preflight.shouldInspectPendingEvents || preflight.pendingEventEntries.length === 0) {
       return;
     }
-    consumeSystemEventEntries(sessionKey, preflight.pendingEventEntries);
+    // For isolated sessions, consume events from both the isolated session and base session
+    if (useIsolatedSession && preflight.baseSessionEvents) {
+      // Consume isolated session events
+      const isolatedEvents = preflight.pendingEventEntries.filter(
+        (event) => !event.contextKey?.startsWith("cron:"),
+      );
+      if (isolatedEvents.length > 0) {
+        // Consume events from the session key that was used for inspection.
+        // When forcedSessionKey is provided, events are peeked from the base session
+        // but we might be running in an isolated session. We must consume from
+        // the same queue that was inspected to avoid leaving stale events.
+        consumeSystemEventEntries(preflight.sessionKeyForEvents, isolatedEvents);
+      }
+      // Consume base session cron events
+      const cronEvents = preflight.baseSessionEvents.filter((event) =>
+        event.contextKey?.startsWith("cron:"),
+      );
+      if (cronEvents.length > 0) {
+        consumeSystemEventEntries(preflight.session.sessionKey, cronEvents);
+      }
+    } else {
+      // Normal case: consume all events from the session
+      consumeSystemEventEntries(sessionKey, preflight.pendingEventEntries);
+    }
   };
 
   const ctx = {
@@ -1009,8 +1064,35 @@ export async function runHeartbeatOnce(opts: {
       typeof heartbeat?.timeoutSeconds === "number" ? heartbeat.timeoutSeconds : undefined;
     const bootstrapContextMode: "lightweight" | undefined =
       heartbeat?.lightContext === true ? "lightweight" : undefined;
+    // Event-driven heartbeats (exec completion, cron, hook/wake, node
+    // notifications, etc.) must drain system events so the agent can see the
+    // results referenced by their prompt.  Only truly periodic heartbeats
+    // (interval timer, retry) skip the drain to avoid silently consuming
+    // events that won't be persisted to the session transcript.
+    //
+    // We invert the check: instead of enumerating every event-driven reason,
+    // we treat everything as event-driven UNLESS it's a known periodic reason.
+    // This is safer — new event sources get drain by default.
+    //
+    // Safety net: even periodic runs check whether events are queued.  Normally
+    // each event type triggers its own event-driven wake (e.g. exec completions
+    // fire reason "exec:<id>:exit" → reasonKind "other" → drain).  But if a
+    // wake was missed (e.g. heartbeats were temporarily disabled when the event
+    // arrived), the next interval run is the only chance to pick them up.
+    // Without this fallback, those events would stay stuck until a user message
+    // or another event-driven wake happens to drain the queue.
+    const reasonKind = resolveHeartbeatReasonKind(opts.reason);
+    const isPeriodicHeartbeat = reasonKind === "interval" || reasonKind === "retry";
+    // Periodic heartbeats drain tagged cron events normally (hasCronEvents →
+    // isEventDriven) and selectively drain wakeRequested events via the
+    // session-system-events layer.  We intentionally do NOT treat arbitrary
+    // queued events as event-driven — some (model switch, fast-mode toggle)
+    // are enqueued without requestHeartbeatNow and are meant for the next
+    // user turn.
+    const isEventDriven = !isPeriodicHeartbeat || hasCronEvents;
     const replyOpts = {
       isHeartbeat: true,
+      isEventDrivenHeartbeat: isEventDriven,
       ...(heartbeatModelOverride ? { heartbeatModelOverride } : {}),
       suppressToolErrorWarnings,
       // Heartbeat timeout is a per-run override so user turns keep the global default.
