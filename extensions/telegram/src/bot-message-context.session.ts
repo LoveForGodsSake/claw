@@ -1,9 +1,4 @@
-import {
-  formatInboundEnvelope,
-  resolveEnvelopeFormatOptions,
-  toLocationContext,
-  type NormalizedLocation,
-} from "openclaw/plugin-sdk/channel-inbound";
+import { formatInboundEnvelope, resolveEnvelopeFormatOptions, toLocationContext, type NormalizedLocation, } from "openclaw/plugin-sdk/channel-inbound";
 import { normalizeCommandBody } from "openclaw/plugin-sdk/command-surface";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-runtime";
 import { resolveChannelContextVisibilityMode } from "openclaw/plugin-sdk/config-runtime";
