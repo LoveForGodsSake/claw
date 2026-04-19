@@ -79,6 +79,7 @@ export type MediaUnderstandingProviderRequestProxyOverride =
   | { mode: "explicit-proxy"; url: string; tls?: MediaUnderstandingProviderRequestTlsOverride };
 
 export type MediaUnderstandingProviderRequestTransportOverrides = {
+  allowPrivateNetwork?: boolean;
   headers?: Record<string, string>;
   auth?: MediaUnderstandingProviderRequestAuthOverride;
   proxy?: MediaUnderstandingProviderRequestProxyOverride;
