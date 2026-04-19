@@ -8,11 +8,14 @@ import {
   type SlackMediaResult,
   type SlackThreadStarter,
 } from "../media.js";
+import { runTasksWithConcurrency } from "./run-with-concurrency.js";
 
 export type SlackResolvedMessageContent = {
   rawBody: string;
   effectiveDirectMedia: SlackMediaResult[] | null;
 };
+
+const SLACK_MENTION_RESOLUTION_CONCURRENCY = 4;
 
 function filterInheritedParentFiles(params: {
   files: SlackFile[] | undefined;
@@ -43,6 +46,7 @@ export async function resolveSlackMessageContent(params: {
   isBotMessage: boolean;
   botToken: string;
   mediaMaxBytes: number;
+  resolveUserName?: (userId: string) => Promise<{ name?: string }>;
 }): Promise<SlackResolvedMessageContent | null> {
   const ownFiles = filterInheritedParentFiles({
     files: params.message.files,
@@ -90,11 +94,55 @@ export async function resolveSlackMessageContent(params: {
           .join("\n")
       : undefined;
 
+  const renderSlackUserMentions = async (text: string | undefined): Promise<string | undefined> => {
+    if (!text || !params.resolveUserName) {
+      return text;
+    }
+    const mentionIds = Array.from(
+      new Set(
+        Array.from(text.matchAll(/<@([A-Z0-9]+)(?:\|[^>]+)?>/gi), (match) => match[1]).filter(
+          Boolean,
+        ),
+      ),
+    );
+    if (mentionIds.length === 0) {
+      return text;
+    }
+    const seen = new Map<string, string | null>();
+    const { results } = await runTasksWithConcurrency({
+      tasks: mentionIds.map((userId) => async () => {
+        const user = await params.resolveUserName?.(userId);
+        const renderedName = normalizeOptionalString(user?.name);
+        return { userId, rendered: renderedName ? `<@${userId}> (${renderedName})` : null };
+      }),
+      limit: SLACK_MENTION_RESOLUTION_CONCURRENCY,
+    });
+    for (const result of results) {
+      if (!result) {
+        continue;
+      }
+      seen.set(result.userId, result.rendered);
+    }
+    if (seen.size === 0) {
+      return text;
+    }
+    return text.replace(/<@([A-Z0-9]+)(?:\|[^>]+)?>/gi, (full, userId: string) => {
+      const rendered = seen.get(userId);
+      return rendered ?? full;
+    });
+  };
+
+  const renderedMessageText = await renderSlackUserMentions(
+    normalizeOptionalString(params.message.text),
+  );
+  const renderedAttachmentText = await renderSlackUserMentions(attachmentContent?.text);
+  const renderedBotAttachmentText = await renderSlackUserMentions(botAttachmentText);
+
   const rawBody =
     [
-      normalizeOptionalString(params.message.text),
-      attachmentContent?.text,
-      botAttachmentText,
+      renderedMessageText,
+      renderedAttachmentText,
+      renderedBotAttachmentText,
       mediaPlaceholder,
       fileOnlyPlaceholder,
     ]
