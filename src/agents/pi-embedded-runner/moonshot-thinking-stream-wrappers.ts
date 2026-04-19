@@ -38,17 +38,14 @@ function normalizeMoonshotThinkingType(value: unknown): MoonshotThinkingType | u
 }
 
 function normalizeMoonshotThinkingKeep(value: unknown): MoonshotThinkingKeep | undefined {
-  if (typeof value === "string") {
-    const normalized = normalizeOptionalLowercaseString(value);
-    if (normalized === "all") {
-      return "all";
-    }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
   }
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return normalizeMoonshotThinkingKeep((value as Record<string, unknown>).keep);
+  const keepValue = (value as Record<string, unknown>).keep;
+  if (typeof keepValue !== "string") {
+    return undefined;
   }
-  return undefined;
+  return normalizeOptionalLowercaseString(keepValue) === "all" ? "all" : undefined;
 }
 
 function isMoonshotToolChoiceCompatible(toolChoice: unknown): boolean {
@@ -122,7 +119,7 @@ export function createMoonshotThinkingWrapper(
       const isKeepCapableModel = payloadObj.model === MOONSHOT_THINKING_KEEP_MODEL_ID;
       if (payloadObj.thinking && typeof payloadObj.thinking === "object") {
         const thinkingObj = payloadObj.thinking as Record<string, unknown>;
-        if (isKeepCapableModel && effectiveThinkingType !== "disabled" && thinkingKeep === "all") {
+        if (isKeepCapableModel && effectiveThinkingType === "enabled" && thinkingKeep === "all") {
           thinkingObj.keep = "all";
         } else if ("keep" in thinkingObj) {
           delete thinkingObj.keep;
