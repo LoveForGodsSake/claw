@@ -20,6 +20,33 @@ export type {
   PluginApprovalResolved,
 } from "openclaw/plugin-sdk/infra-runtime";
 
+const INVALID_REQUEST = "INVALID_REQUEST";
+const APPROVAL_NOT_FOUND = "APPROVAL_NOT_FOUND";
+
+function isStructuredApprovalNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const gatewayCode =
+    typeof (error as { gatewayCode?: unknown }).gatewayCode === "string"
+      ? (error as { gatewayCode: string }).gatewayCode
+      : null;
+  if (gatewayCode === APPROVAL_NOT_FOUND) {
+    return true;
+  }
+  if (gatewayCode !== INVALID_REQUEST) {
+    return false;
+  }
+  const details = (error as { details?: unknown }).details;
+  if (!details || typeof details !== "object" || Array.isArray(details)) {
+    return false;
+  }
+  return (
+    typeof (details as { reason?: unknown }).reason === "string" &&
+    (details as { reason: string }).reason === APPROVAL_NOT_FOUND
+  );
+}
+
 function decodeCustomIdValue(value: string): string {
   try {
     return decodeURIComponent(value);
@@ -53,7 +80,10 @@ export function parseExecApprovalData(
 
 export type ExecApprovalButtonContext = {
   getApprovers: () => string[];
-  resolveApproval: (approvalId: string, decision: ExecApprovalDecision) => Promise<boolean>;
+  resolveApproval: (
+    approvalId: string,
+    decision: ExecApprovalDecision,
+  ) => Promise<{ ok: true } | { ok: false; reason: "error" | "not-found" }>;
 };
 
 export class ExecApprovalButton extends Button {
@@ -100,8 +130,12 @@ export class ExecApprovalButton extends Button {
       await interaction.acknowledge();
     } catch {}
 
-    const ok = await this.ctx.resolveApproval(parsed.approvalId, parsed.action);
-    if (!ok) {
+    const resolution = await this.ctx.resolveApproval(parsed.approvalId, parsed.action);
+    if (!resolution.ok) {
+      // Stale buttons can race with auto-resolution; keep those clicks silent.
+      if (resolution.reason === "not-found") {
+        return;
+      }
       try {
         await interaction.followUp({
           content: `Failed to submit approval decision for **${decisionLabel}**. The request may have expired or already been resolved.`,
@@ -138,9 +172,11 @@ export function createDiscordExecApprovalButtonContext(params: {
           gatewayUrl: params.gatewayUrl,
           clientDisplayName: `Discord approval (${params.accountId})`,
         });
-        return true;
-      } catch {
-        return false;
+        return { ok: true };
+      } catch (error) {
+        return isStructuredApprovalNotFoundError(error)
+          ? { ok: false, reason: "not-found" }
+          : { ok: false, reason: "error" };
       }
     },
   };
