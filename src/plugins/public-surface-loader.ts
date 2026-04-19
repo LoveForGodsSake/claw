@@ -177,8 +177,15 @@ export function loadBundledPluginPublicArtifactModuleSync<T extends object>(para
   const sentinel = {} as T;
   loadedPublicSurfaceModules.set(location.modulePath, sentinel);
   try {
-    const loaded = loadPublicSurfaceModule(location.modulePath) as T;
-    Object.assign(sentinel, loaded);
+    const loaded = loadPublicSurfaceModule(location.modulePath);
+    // Defensive: if loaded is null/undefined, refuse to cache and throw
+    if (loaded === undefined || loaded === null) {
+      loadedPublicSurfaceModules.delete(location.modulePath);
+      throw new Error(
+        `Bundled plugin public surface loaded but returned null/undefined: ${location.modulePath}`,
+      );
+    }
+    Object.assign(sentinel, loaded as T);
     return sentinel;
   } catch (error) {
     loadedPublicSurfaceModules.delete(location.modulePath);
