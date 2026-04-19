@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
+import { extractKeywords } from "openclaw/plugin-sdk/memory-core-host-engine-qmd";
 import {
   cosineSimilarity,
   parseEmbedding,
@@ -9,6 +10,197 @@ const vectorToBlob = (embedding: number[]): Buffer =>
   Buffer.from(new Float32Array(embedding).buffer);
 const FTS_QUERY_TOKEN_RE = /[\p{L}\p{N}_]+/gu;
 const SHORT_CJK_TRIGRAM_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u3131-\u3163]/u;
+
+/**
+ * Extract a relevant snippet window around the query match in the text.
+ * If the query is found, returns a window centered on the match.
+ * Otherwise falls back to the beginning of the text.
+ */
+function extractRelevantSnippet(
+  text: string,
+  query: string,
+  maxChars: number,
+  ftsTokenizer?: "unicode61" | "trigram",
+): { snippet: string; offsetLines: number; snippetLines: number; anchorFound: boolean } {
+  if (text.length <= maxChars) {
+    return {
+      snippet: text,
+      offsetLines: 0,
+      snippetLines: (text.match(/\n/g) || []).length,
+      anchorFound: true,
+    };
+  }
+
+  // Use the same tokenizer as the search engine so CJK terms and
+  // conversational queries produce correct anchor terms.
+  const lowerText = text.toLowerCase();
+
+  // Build a mapping from lowerText offsets back to original text offsets.
+  // Unicode lowercasing is not always length-preserving (e.g. Turkish İ
+  // [U+0130, 1 code unit] lowercases to i̇ [U+0069 + U+0307, 2 code units]).
+  // Without this mapping, indexOf results from lowerText would drift forward
+  // when used to window the original text.
+  const lowerToOrig: number[] = [];
+  {
+    let lowerIdx = 0;
+    for (let origIdx = 0; origIdx < text.length; origIdx++) {
+      const lc = text[origIdx].toLowerCase();
+      for (let j = 0; j < lc.length; j++) {
+        lowerToOrig[lowerIdx++] = origIdx;
+      }
+    }
+  }
+
+  let queryTerms = extractKeywords(query).toSorted((a, b) => b.length - a.length);
+
+  // When the FTS index uses trigram tokenization, the full query string is a
+  // valid match token (e.g. CJK "北京市" is indexed as-is).  Prepend it so
+  // snippet anchoring tries the trigram-matched term before the shorter pieces
+  // that extractKeywords may produce.
+  if (ftsTokenizer === "trigram") {
+    const full = query.trim().toLowerCase();
+    if (full.length > 0 && !queryTerms.includes(full)) {
+      queryTerms = [full, ...queryTerms];
+    }
+    // For multi-term trigram queries (e.g. "成语接龙 游戏" or "成语接龙,游戏"),
+    // the full query with separators may not match verbatim in stored text.
+    // Split on both whitespace and punctuation (matching FTS_QUERY_TOKEN_RE
+    // token boundaries) so each segment can anchor the snippet independently.
+    const segments = full
+      .split(/[^\p{L}\p{N}_]+/u)
+      .filter((s) => s.length > 0)
+      .toSorted((a, b) => b.length - a.length);
+    if (segments.length > 1) {
+      for (const seg of segments) {
+        if (!queryTerms.includes(seg)) {
+          queryTerms.push(seg);
+        }
+      }
+    }
+  }
+
+  // extractKeywords drops pure-numeric tokens (e.g. "404", "2024").
+  // For mixed queries like "error 404", append numeric tokens that
+  // extractKeywords removed so they can still anchor the snippet.
+  {
+    const rawTokens = query
+      .toLowerCase()
+      .split(/[^a-z0-9]+/i)
+      .filter((t) => t.length >= 2);
+    const numericTokens = rawTokens.filter((t) => /^\d+$/.test(t) && !queryTerms.includes(t));
+    if (queryTerms.length === 0) {
+      // Entirely numeric query — use all raw tokens.
+      queryTerms = rawTokens.toSorted((a, b) => b.length - a.length);
+    } else if (numericTokens.length > 0) {
+      // Mixed query — append missing numeric tokens so anchoring
+      // considers them alongside the keyword-extracted terms.
+      queryTerms = [...queryTerms, ...numericTokens.toSorted((a, b) => b.length - a.length)];
+    }
+  }
+
+  let matchIndex = -1;
+
+  // Normalize text for diacritic-insensitive matching (mirrors SQLite
+  // unicode61 tokenizer folding: résumé → resume, café → cafe).
+  const foldDiacritics = (s: string): string => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const normalizedText = foldDiacritics(lowerText);
+
+  // Build a mapping from normalized-string offsets to original-string offsets.
+  // NFD normalization + combining mark removal can make the normalized string
+  // shorter than the original (e.g. precomposed "é" [1 char] decomposes to
+  // "e\u0301" [2 chars] in NFD, then stripping the mark yields "e" [1 char]).
+  // normToOrig[i] gives the lowerText index for normalizedText[i].
+  const normToOrig: number[] = [];
+  {
+    const nfd = lowerText.normalize("NFD");
+    // First map every NFD position back to the lowerText position it came from.
+    const nfdToOrig: number[] = Array.from({ length: nfd.length });
+    let nfdIdx = 0;
+    for (let origIdx = 0; origIdx < lowerText.length; origIdx++) {
+      const decomposed = lowerText[origIdx].normalize("NFD");
+      for (let j = 0; j < decomposed.length; j++) {
+        nfdToOrig[nfdIdx++] = origIdx;
+      }
+    }
+    // Now walk the NFD string, skip combining marks (which were stripped to
+    // produce normalizedText), and carry through the original position.
+    for (let ni = 0; ni < nfd.length; ni++) {
+      if (/[\u0300-\u036f]/.test(nfd[ni])) {
+        continue;
+      }
+      normToOrig.push(nfdToOrig[ni]);
+    }
+  }
+
+  // Find the first matching term — try both raw indexOf and
+  // diacritic-folded indexOf so FTS unicode61 normalized matches
+  // (e.g. query "resume" matching stored "résumé") still anchor
+  // the snippet at the correct position.
+  for (const term of queryTerms) {
+    let idx = lowerText.indexOf(term);
+    if (idx !== -1) {
+      // Map lowerText offset back to original text offset in case
+      // toLowerCase() changed the string length.
+      matchIndex = idx < lowerToOrig.length ? lowerToOrig[idx] : text.length;
+      break;
+    }
+    // Fallback: try diacritic-folded matching.
+    const normIdx = normalizedText.indexOf(foldDiacritics(term));
+    if (normIdx !== -1) {
+      // Map normalized-string offset → lowerText offset → original text offset.
+      const lowerIdx = normIdx < normToOrig.length ? normToOrig[normIdx] : lowerText.length;
+      matchIndex = lowerIdx < lowerToOrig.length ? lowerToOrig[lowerIdx] : text.length;
+      break;
+    }
+  }
+
+  // No keyword anchor found — semantic/vector matches may not share literal
+  // tokens with the query.  Return a tail window of the chunk capped at
+  // maxChars so the snippet stays within the payload budget while still
+  // capturing content that appears later in the chunk (the common case for
+  // purely semantic hits).
+  if (matchIndex === -1) {
+    const tailStart = Math.max(0, text.length - maxChars);
+    const tailText = tailStart === 0 ? text : text.substring(tailStart);
+    const cappedSnippet = truncateUtf16Safe(tailText, maxChars);
+    const offsetLines =
+      tailStart > 0 ? (text.substring(0, tailStart).match(/\n/g) || []).length : 0;
+    return {
+      snippet: cappedSnippet,
+      offsetLines,
+      snippetLines: (cappedSnippet.match(/\n/g) || []).length,
+      anchorFound: false,
+    };
+  }
+
+  // Calculate window start, trying to center the match
+  const halfWindow = Math.floor(maxChars / 2);
+  let windowStart = Math.max(0, matchIndex - halfWindow);
+  let windowEnd = Math.min(text.length, windowStart + maxChars);
+
+  // Adjust if we're near the end
+  if (windowEnd === text.length && windowEnd - windowStart < maxChars) {
+    windowStart = Math.max(0, windowEnd - maxChars);
+  }
+
+  // Try to start at a line boundary for cleaner output
+  if (windowStart > 0) {
+    const lineStart = text.lastIndexOf("\n", windowStart);
+    if (lineStart !== -1 && windowStart - lineStart < 100) {
+      windowStart = lineStart + 1;
+      // Recalculate windowEnd to maintain maxChars length after snap
+      windowEnd = Math.min(text.length, windowStart + maxChars);
+    }
+  }
+
+  // Count lines before the window to adjust startLine/endLine display
+  const textBeforeWindow = text.substring(0, windowStart);
+  const offsetLines = (textBeforeWindow.match(/\n/g) || []).length;
+
+  const snippet = truncateUtf16Safe(text.substring(windowStart, windowEnd), maxChars);
+  const snippetLines = (snippet.match(/\n/g) || []).length;
+  return { snippet, offsetLines, snippetLines, anchorFound: true };
+}
 
 export type SearchSource = string;
 
@@ -112,8 +304,10 @@ export async function searchVector(params: {
   vectorTable: string;
   providerModel: string;
   queryVec: number[];
+  queryText: string;
   limit: number;
   snippetMaxChars: number;
+  ftsTokenizer?: "unicode61" | "trigram";
   ensureVectorReady: (dimensions: number) => Promise<boolean>;
   sourceFilterVec: { sql: string; params: SearchSource[] };
   sourceFilterChunks: { sql: string; params: SearchSource[] };
@@ -147,15 +341,40 @@ export async function searchVector(params: {
       source: SearchSource;
       dist: number;
     }>;
-    return rows.map((row) => ({
-      id: row.id,
-      path: row.path,
-      startLine: row.start_line,
-      endLine: row.end_line,
-      score: 1 - row.dist,
-      snippet: truncateUtf16Safe(row.text, params.snippetMaxChars),
-      source: row.source,
-    }));
+    return rows.map((row) => {
+      const { snippet, offsetLines, snippetLines, anchorFound } = extractRelevantSnippet(
+        row.text,
+        params.queryText,
+        params.snippetMaxChars,
+        params.ftsTokenizer,
+      );
+      // Session chunks use sparse remapped line numbers (from JSONL lineMap)
+      // that are not contiguous, so applying a text-based offset can produce
+      // synthetic line numbers that don't exist.  Keep original range for sessions.
+      const isSessionSource = row.source === "sessions";
+      // When no anchor was found the snippet is a fallback window; preserve
+      // the chunk's original line span so follow-up memory_get reads don't
+      // skip earlier content that may contain the semantic match.
+      const adjustedStart =
+        isSessionSource || !anchorFound
+          ? row.start_line
+          : Math.min(row.start_line + offsetLines, row.end_line);
+      // Always clamp to the chunk's original end_line to
+      // guard against synthetic newlines inflating the count.
+      const endLine =
+        !isSessionSource && anchorFound
+          ? Math.min(adjustedStart + snippetLines, row.end_line)
+          : row.end_line;
+      return {
+        id: row.id,
+        path: row.path,
+        startLine: adjustedStart,
+        endLine,
+        score: 1 - row.dist,
+        snippet,
+        source: row.source,
+      };
+    });
   }
 
   const candidates = listChunks({
@@ -172,15 +391,33 @@ export async function searchVector(params: {
   return scored
     .toSorted((a, b) => b.score - a.score)
     .slice(0, params.limit)
-    .map((entry) => ({
-      id: entry.chunk.id,
-      path: entry.chunk.path,
-      startLine: entry.chunk.startLine,
-      endLine: entry.chunk.endLine,
-      score: entry.score,
-      snippet: truncateUtf16Safe(entry.chunk.text, params.snippetMaxChars),
-      source: entry.chunk.source,
-    }));
+    .map((entry) => {
+      const { snippet, offsetLines, snippetLines, anchorFound } = extractRelevantSnippet(
+        entry.chunk.text,
+        params.queryText,
+        params.snippetMaxChars,
+        params.ftsTokenizer,
+      );
+      // Session chunks use sparse remapped line numbers; skip offset adjustment.
+      const isSessionSource = entry.chunk.source === "sessions";
+      const adjustedStart =
+        isSessionSource || !anchorFound
+          ? entry.chunk.startLine
+          : Math.min(entry.chunk.startLine + offsetLines, entry.chunk.endLine);
+      const endLine =
+        !isSessionSource && anchorFound
+          ? Math.min(adjustedStart + snippetLines, entry.chunk.endLine)
+          : entry.chunk.endLine;
+      return {
+        id: entry.chunk.id,
+        path: entry.chunk.path,
+        startLine: adjustedStart,
+        endLine,
+        score: entry.score,
+        snippet,
+        source: entry.chunk.source,
+      };
+    });
 }
 
 export function listChunks(params: {
@@ -294,14 +531,30 @@ export async function searchKeyword(params: {
           ftsScore: textScore,
         })
       : textScore;
+    const { snippet, offsetLines, snippetLines, anchorFound } = extractRelevantSnippet(
+      row.text,
+      params.query,
+      params.snippetMaxChars,
+      params.ftsTokenizer,
+    );
+    // Session chunks use sparse remapped line numbers; skip offset adjustment.
+    const isSessionSource = row.source === "sessions";
+    const adjustedStart =
+      isSessionSource || !anchorFound
+        ? row.start_line
+        : Math.min(row.start_line + offsetLines, row.end_line);
+    const endLine =
+      !isSessionSource && anchorFound
+        ? Math.min(adjustedStart + snippetLines, row.end_line)
+        : row.end_line;
     return {
       id: row.id,
       path: row.path,
-      startLine: row.start_line,
-      endLine: row.end_line,
+      startLine: adjustedStart,
+      endLine,
       score,
       textScore,
-      snippet: truncateUtf16Safe(row.text, params.snippetMaxChars),
+      snippet,
       source: row.source,
     };
   });
