@@ -67,6 +67,6 @@ describe("describeMoonshotVideo", () => {
     });
 
     expect(result.text).toBe("reasoned answer");
-    expect(result.model).toBe("kimi-k2.5");
+    expect(result.model).toBe("kimi-k2.6");
   });
 });

@@ -26,6 +26,7 @@ import type { ProviderWrapStreamFnContext } from "./plugin-entry.js";
 import {
   createMoonshotThinkingWrapper,
   createToolStreamWrapper,
+  resolveMoonshotThinkingKeep,
   resolveMoonshotThinkingType,
 } from "./provider-stream-shared.js";
 export {
@@ -42,6 +43,7 @@ export {
   isAnthropicBedrockModel,
   type ProviderStreamWrapperFactory,
   resolveAnthropicPayloadPolicy,
+  resolveMoonshotThinkingKeep,
   resolveMoonshotThinkingType,
   streamWithPayloadPatch,
 } from "./provider-stream-shared.js";
@@ -73,7 +75,10 @@ export function buildProviderStreamFamilyHooks(
             configuredThinking: ctx.extraParams?.thinking,
             thinkingLevel: ctx.thinkingLevel,
           });
-          return createMoonshotThinkingWrapper(ctx.streamFn, thinkingType);
+          const thinkingKeep = resolveMoonshotThinkingKeep({
+            configuredThinking: ctx.extraParams?.thinking,
+          });
+          return createMoonshotThinkingWrapper(ctx.streamFn, thinkingType, thinkingKeep);
         },
       };
     case "kilocode-thinking":
